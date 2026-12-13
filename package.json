@@ -1,0 +1,15 @@
+{
+  "name": "cfcollab",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CFCollab - Real-time collaborative Codeforces problem-solving workspace",
+  "scripts": {
+    "dev": "concurrently -n SERVER,CLIENT -c cyan,magenta \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix server run build && npm --prefix client run build",
+    "start": "concurrently -n SERVER,CLIENT -c cyan,magenta \"npm --prefix server run start\" \"npm --prefix client run start\"",
+    "install:all": "npm install && npm --prefix server install && npm --prefix client install"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

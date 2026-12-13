@@ -1,0 +1,39 @@
+{
+  "name": "cfcollab-client",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --port 3000",
+    "build": "next build",
+    "start": "next start --port 3000",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@excalidraw/excalidraw": "^0.18.1",
+    "@monaco-editor/react": "^4.7.0",
+    "diff": "^7.0.0",
+    "katex": "^0.16.21",
+    "lucide-react": "^0.479.0",
+    "monaco-editor": "^0.52.2",
+    "next": "^15.3.0",
+    "peerjs": "^1.5.5",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-resizable-panels": "2.1.9",
+    "socket.io-client": "^4.8.1",
+    "y-monaco": "^0.1.6",
+    "y-websocket": "2.1.0",
+    "yjs": "^13.6.24"
+  },
+  "devDependencies": {
+    "@types/diff": "^7.0.0",
+    "@types/katex": "^0.16.7",
+    "@types/node": "^20.17.24",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "autoprefixer": "^10.4.21",
+    "postcss": "^8.5.3",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.8.2"
+  }
+}

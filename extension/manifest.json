@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "CFCollab Problem Importer",
+  "version": "1.0.0",
+  "description": "Send the active Codeforces problem statement and sample test cases directly into a CFCollab room in one click.",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": [
+    "http://localhost:4000/*",
+    "http://127.0.0.1:4000/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Send to CFCollab"
+  }
+}

@@ -1,0 +1,23 @@
+{$SITE_ADDRESS::80} {
+	encode gzip
+
+	handle /api/* {
+		reverse_proxy server:4000
+	}
+
+	handle /socket.io/* {
+		reverse_proxy server:4000
+	}
+
+	handle /yjs/* {
+		reverse_proxy server:4000
+	}
+
+	handle /yjs {
+		reverse_proxy server:4000
+	}
+
+	handle {
+		reverse_proxy client:3000
+	}
+}
