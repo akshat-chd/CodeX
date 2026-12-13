@@ -3,6 +3,12 @@ declare module 'y-websocket/bin/utils' {
   import type WebSocket from 'ws';
   import type * as Y from 'yjs';
 
+  export interface WSSharedDoc extends Y.Doc {
+    conns: Map<unknown, Set<number>>;
+  }
+
+  export const docs: Map<string, WSSharedDoc>;
+
   export function setupWSConnection(
     conn: WebSocket,
     req: IncomingMessage,

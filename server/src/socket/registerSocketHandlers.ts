@@ -44,6 +44,11 @@ function mergeWhiteboardElements(
   return Array.from(map.values());
 }
 
+function compactWhiteboard(elements: Record<string, unknown>[]): Record<string, unknown>[] {
+  if (elements.length <= 250) return elements;
+  return elements.filter((el) => !el.isDeleted);
+}
+
 export function registerSocketHandlers(io: Server, store: RoomStore) {
   const socketToRoom = new Map<string, string>();
 
@@ -51,6 +56,12 @@ export function registerSocketHandlers(io: Server, store: RoomStore) {
     socket.on('room:join', async (payload: JoinPayload) => {
       const { roomId, userId, name, color } = payload || {};
       if (!roomId || !userId) return;
+
+      const room = await store.getRoom(roomId);
+      if (!room) {
+        socket.emit('room:not-found', { roomId });
+        return;
+      }
 
       const prevRoomId = socketToRoom.get(socket.id);
       if (prevRoomId && prevRoomId !== roomId) {
@@ -60,7 +71,6 @@ export function registerSocketHandlers(io: Server, store: RoomStore) {
       socket.join(roomId);
       socketToRoom.set(socket.id, roomId);
 
-      const room = await store.getOrCreateRoom(roomId);
       const existingIdx = room.participants.findIndex(
         (p) => p.socketId === socket.id || p.userId === userId
       );
@@ -101,7 +111,8 @@ export function registerSocketHandlers(io: Server, store: RoomStore) {
       'code:language-change',
       async ({ roomId, language }: { roomId: string; language: Language }) => {
         if (!roomId || !language) return;
-        const room = await store.getOrCreateRoom(roomId);
+        const room = await store.getRoom(roomId);
+        if (!room) return;
         room.language = language;
         await store.saveRoom(room);
         socket.to(roomId).emit('code:language-change', { language });
@@ -112,7 +123,8 @@ export function registerSocketHandlers(io: Server, store: RoomStore) {
       'tests:add',
       async ({ roomId, testCase }: { roomId: string; testCase: TestCase }) => {
         if (!roomId || !testCase) return;
-        const room = await store.getOrCreateRoom(roomId);
+        const room = await store.getRoom(roomId);
+        if (!room) return;
         room.testCases.push(testCase);
         await store.saveRoom(room);
         io.to(roomId).emit('tests:updated', room.testCases);
@@ -123,7 +135,8 @@ export function registerSocketHandlers(io: Server, store: RoomStore) {
       'tests:update',
       async ({ roomId, testCase }: { roomId: string; testCase: TestCase }) => {
         if (!roomId || !testCase) return;
-        const room = await store.getOrCreateRoom(roomId);
+        const room = await store.getRoom(roomId);
+        if (!room) return;
         const idx = room.testCases.findIndex((t) => t.id === testCase.id);
         if (idx >= 0) {
           room.testCases[idx] = testCase;
@@ -137,7 +150,8 @@ export function registerSocketHandlers(io: Server, store: RoomStore) {
       'tests:delete',
       async ({ roomId, testId }: { roomId: string; testId: string }) => {
         if (!roomId || !testId) return;
-        const room = await store.getOrCreateRoom(roomId);
+        const room = await store.getRoom(roomId);
+        if (!room) return;
         room.testCases = room.testCases.filter((t) => t.id !== testId);
         delete room.executionResults[testId];
         await store.saveRoom(room);
@@ -160,8 +174,11 @@ export function registerSocketHandlers(io: Server, store: RoomStore) {
         elements: WhiteboardElementLike[];
       }) => {
         if (!roomId || !Array.isArray(elements)) return;
-        const room = await store.getOrCreateRoom(roomId);
-        room.whiteboardElements = mergeWhiteboardElements(room.whiteboardElements, elements);
+        const room = await store.getRoom(roomId);
+        if (!room) return;
+        room.whiteboardElements = compactWhiteboard(
+          mergeWhiteboardElements(room.whiteboardElements, elements)
+        );
         await store.saveRoom(room);
         socket.to(roomId).emit('whiteboard:update', {
           elements,
@@ -172,7 +189,8 @@ export function registerSocketHandlers(io: Server, store: RoomStore) {
 
     socket.on('voice:join', async ({ roomId, peerId }: { roomId: string; peerId: string }) => {
       if (!roomId || !peerId) return;
-      const room = await store.getOrCreateRoom(roomId);
+      const room = await store.getRoom(roomId);
+      if (!room) return;
       const participant = room.participants.find((p) => p.socketId === socket.id);
       if (participant) {
         participant.inVoice = true;

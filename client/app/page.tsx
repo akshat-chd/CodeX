@@ -15,7 +15,7 @@ import {
   Users,
 } from 'lucide-react';
 import {
-  generateRoomId,
+  API_URL,
   getStoredDisplayName,
   saveDisplayName,
 } from '@/lib/constants';
@@ -27,6 +27,8 @@ export default function LandingPage() {
   const [displayName, setDisplayName] = useState('');
   const [joinRoomInput, setJoinRoomInput] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [isCreating, setIsCreating] = useState(false);
+  const [isJoining, setIsJoining] = useState(false);
 
   useEffect(() => {
     const saved = getStoredDisplayName();
@@ -46,15 +48,28 @@ export default function LandingPage() {
     return true;
   };
 
-  const handleCreateRoom = () => {
-    if (!ensureDisplayName()) return;
-    const roomId = generateRoomId();
-    router.push(`/room/${roomId}`);
+  const handleCreateRoom = async () => {
+    if (!ensureDisplayName() || isCreating) return;
+    setIsCreating(true);
+    try {
+      const res = await fetch(`${API_URL}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const data = await res.json();
+      if (!res.ok || !data.roomId) {
+        throw new Error(data.error || 'Failed to create room');
+      }
+      router.push(`/room/${encodeURIComponent(data.roomId)}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reach server to create room.');
+      setIsCreating(false);
+    }
   };
 
-  const handleJoinRoom = (e: React.FormEvent) => {
+  const handleJoinRoom = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!ensureDisplayName()) return;
+    if (!ensureDisplayName() || isJoining) return;
 
     let cleanRoomId = joinRoomInput.trim();
     if (!cleanRoomId) {
@@ -67,7 +82,22 @@ export default function LandingPage() {
       cleanRoomId = urlMatch[1];
     }
 
-    router.push(`/room/${encodeURIComponent(cleanRoomId)}`);
+    setIsJoining(true);
+    try {
+      const res = await fetch(`${API_URL}/api/rooms/${encodeURIComponent(cleanRoomId)}`);
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setError(
+          data.error || `Room "${cleanRoomId}" does not exist or has expired.`
+        );
+        setIsJoining(false);
+        return;
+      }
+      router.push(`/room/${encodeURIComponent(cleanRoomId)}`);
+    } catch {
+      setError('Unable to reach server to verify room.');
+      setIsJoining(false);
+    }
   };
 
   return (
@@ -217,10 +247,11 @@ export default function LandingPage() {
             <button
               type="button"
               onClick={handleCreateRoom}
-              className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white dark:text-zinc-950 font-semibold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors"
+              disabled={isCreating || isJoining}
+              className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 disabled:opacity-50 text-white dark:text-zinc-950 font-semibold text-sm flex items-center justify-center gap-2 shadow-sm transition-colors"
             >
               <Plus className="h-4 w-4" />
-              Create New Room
+              {isCreating ? 'Creating Room...' : 'Create New Room'}
             </button>
 
             <div className="relative flex items-center py-1">
@@ -244,9 +275,10 @@ export default function LandingPage() {
               />
               <button
                 type="submit"
-                className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-slate-800 dark:text-zinc-100 text-sm font-medium flex items-center gap-1.5 transition-colors border border-slate-200 dark:border-zinc-700"
+                disabled={isJoining || isCreating}
+                className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 disabled:opacity-50 text-slate-800 dark:text-zinc-100 text-sm font-medium flex items-center gap-1.5 transition-colors border border-slate-200 dark:border-zinc-700"
               >
-                Join
+                {isJoining ? 'Checking...' : 'Join'}
                 <ArrowRight className="h-4 w-4" />
               </button>
             </form>

@@ -26,10 +26,30 @@ function normalizeServerOrigin(raw) {
   }
 }
 
-// Restore saved settings
-chrome.storage.local.get(['cfcollab_room', 'cfcollab_server'], (res) => {
-  if (res.cfcollab_room) roomInput.value = res.cfcollab_room;
-  if (res.cfcollab_server) serverInput.value = res.cfcollab_server;
+// Auto-detect an open CFCollab /room/<id> tab first, else fall back to saved values
+chrome.tabs.query({}, (tabs) => {
+  const roomTab = (tabs || []).find(
+    (t) => typeof t.url === 'string' && /\/room\/[A-Za-z0-9_-]+/.test(t.url)
+  );
+  if (roomTab && roomTab.url) {
+    try {
+      const parsed = new URL(roomTab.url);
+      const roomId = extractRoomId(parsed.pathname);
+      if (roomId) {
+        roomInput.value = roomId;
+        serverInput.value = parsed.origin;
+        showStatus(`Auto-detected open room ${roomId}`, false);
+        return;
+      }
+    } catch {
+      // fall back to storage
+    }
+  }
+
+  chrome.storage.local.get(['cfcollab_room', 'cfcollab_server'], (res) => {
+    if (res.cfcollab_room) roomInput.value = res.cfcollab_room;
+    if (res.cfcollab_server) serverInput.value = res.cfcollab_server;
+  });
 });
 
 sendBtn.addEventListener('click', async () => {
@@ -38,11 +58,10 @@ sendBtn.addEventListener('click', async () => {
   const roomId = extractRoomId(roomInput.value) || extractRoomId(rawServer);
 
   if (!roomId) {
-    showStatus('Please enter a Room ID or invite link.', true);
+    showStatus('Please enter a Room ID or keep a CFCollab room tab open.', true);
     return;
   }
 
-  // Keep UI fields clean so user sees normalized values
   serverInput.value = serverUrl;
   roomInput.value = roomId;
 

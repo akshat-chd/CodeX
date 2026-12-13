@@ -46,6 +46,13 @@ interface PistonResponse {
   };
 }
 
+const MAX_OUTPUT_CHARS = 128 * 1024;
+
+function truncateOutput(text: string): string {
+  if (text.length <= MAX_OUTPUT_CHARS) return text;
+  return `${text.slice(0, MAX_OUTPUT_CHARS)}\n... [output truncated at 128 KB]`;
+}
+
 function normalizeForVerdict(text: string): string {
   return text
     .replace(/\r\n/g, '\n')
@@ -155,8 +162,8 @@ export class PistonRunner implements CodeRunner {
         };
       }
 
-      const actualOutput = (data.run.stdout || '').replace(/\r\n/g, '\n');
-      const stderr = (data.run.stderr || '').trim();
+      const actualOutput = truncateOutput((data.run.stdout || '').replace(/\r\n/g, '\n'));
+      const stderr = truncateOutput((data.run.stderr || '').trim());
 
       let verdict: ExecutionVerdict = 'WA';
       if (data.run.signal === 'SIGKILL' || data.run.signal === 'SIGTERM') {
@@ -241,10 +248,13 @@ export class PistonRunner implements CodeRunner {
       };
     }
 
-    // Run remaining tests sequentially with small pacing to respect Piston public rate limits
+    // Run remaining tests sequentially (skip delay when using self-hosted Piston)
+    const isPublicEmkc = this.apiUrl.includes('emkc.org');
     const results: TestExecutionResult[] = [firstResult];
     for (let i = 1; i < req.testCases.length; i++) {
-      await new Promise((r) => setTimeout(r, 220));
+      if (isPublicEmkc) {
+        await new Promise((r) => setTimeout(r, 220));
+      }
       const res = await this.executeSingle(runtime, req.code, req.testCases[i], timeLimitMs);
       results.push(res);
     }
@@ -414,7 +424,7 @@ export class LocalRunner implements CodeRunner {
           timeoutMs: timeLimitMs,
         });
         const elapsed = Date.now() - start;
-        const actualOutput = res.stdout.replace(/\r\n/g, '\n');
+        const actualOutput = truncateOutput(res.stdout.replace(/\r\n/g, '\n'));
 
         let verdict: ExecutionVerdict = 'WA';
         if (res.timedOut) {
@@ -433,7 +443,7 @@ export class LocalRunner implements CodeRunner {
           testName: tc.name,
           verdict,
           stdout: actualOutput,
-          stderr: res.stderr.trim(),
+          stderr: truncateOutput(res.stderr.trim()),
           expectedOutput: tc.expectedOutput,
           actualOutput,
           runtimeMs: elapsed,
@@ -448,13 +458,51 @@ export class LocalRunner implements CodeRunner {
   }
 }
 
+class AsyncSemaphore {
+  private active = 0;
+  private readonly queue: (() => void)[] = [];
+
+  constructor(private readonly maxConcurrent: number) {}
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    if (this.active >= this.maxConcurrent) {
+      await new Promise<void>((resolve) => this.queue.push(resolve));
+    }
+    this.active++;
+    try {
+      return await task();
+    } finally {
+      this.active--;
+      const next = this.queue.shift();
+      if (next) next();
+    }
+  }
+}
+
+export class QueuedCodeRunner implements CodeRunner {
+  private readonly semaphore: AsyncSemaphore;
+
+  constructor(
+    private readonly inner: CodeRunner,
+    maxConcurrent = Number(process.env.MAX_CONCURRENT_EXECUTIONS || 2)
+  ) {
+    this.semaphore = new AsyncSemaphore(Math.max(1, maxConcurrent));
+  }
+
+  executeAll(req: ExecuteRequest): Promise<ExecuteBatchResult> {
+    return this.semaphore.run(() => this.inner.executeAll(req));
+  }
+}
+
 export function createCodeRunner(): CodeRunner {
   const provider = (process.env.RUNNER_PROVIDER || 'piston').toLowerCase();
+  let runner: CodeRunner;
   if (provider === 'judge0') {
-    return new Judge0Runner();
+    runner = new Judge0Runner();
+  } else if (provider === 'local') {
+    runner = new LocalRunner();
+  } else {
+    runner = new PistonRunner();
   }
-  if (provider === 'local') {
-    return new LocalRunner();
-  }
-  return new PistonRunner();
+  return new QueuedCodeRunner(runner);
 }

@@ -1,11 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bookmark,
   Check,
   Code2,
   Copy,
+  Download,
   FileEdit,
   Plus,
   Puzzle,
@@ -13,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { API_URL, getPublicApiOrigin } from '@/lib/constants';
+import { buildImportBookmarklet } from './ProblemViewer';
 import { TestCase } from '@/types/room';
 
 interface ManualProblemModalProps {
@@ -73,6 +76,7 @@ export default function ManualProblemModal({
   if (!isOpen) return null;
 
   const companionWebhookUrl = `${getPublicApiOrigin()}/api/rooms/${encodeURIComponent(roomId)}/companion`;
+  const bookmarkletHref = useMemo(() => buildImportBookmarklet(roomId), [roomId]);
 
   const handleCopyWebhook = async () => {
     try {
@@ -431,22 +435,49 @@ export default function ManualProblemModal({
 
           {activeTab === 'extension' && (
             <div className="space-y-4 text-xs text-slate-600 dark:text-zinc-300 leading-relaxed">
-              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-zinc-900/70 border border-slate-200 dark:border-zinc-800 space-y-2">
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-zinc-900/70 border border-slate-200 dark:border-zinc-800 space-y-2.5">
                 <div className="font-semibold text-emerald-600 dark:text-emerald-400">
-                  Option 1: CFCollab Companion Chrome Extension (Full Statement + Tests)
+                  Option 1: 1-Click Bookmarklet (Zero Install / Works in Chrome, Safari, Firefox)
+                </div>
+                <p className="text-slate-500 dark:text-zinc-400">
+                  Browsers block websites from auto-installing extensions. Instead, drag this button
+                  to your Bookmarks Bar once, then click it on any Codeforces problem page:
+                </p>
+                <a
+                  href={bookmarkletHref}
+                  onClick={(e) => e.preventDefault()}
+                  title="Drag this button to your browser Bookmarks Bar"
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-grab active:cursor-grabbing"
+                >
+                  <Bookmark className="h-3.5 w-3.5" />
+                  Send to Room {roomId}
+                </a>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-zinc-900/70 border border-slate-200 dark:border-zinc-800 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                    Option 2: CFCollab Companion Extension (Auto-detects open room)
+                  </span>
+                  <a
+                    href={`${API_URL}/api/extension/download`}
+                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-950 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-[11px] font-medium text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1 shrink-0"
+                  >
+                    <Download className="h-3 w-3" />
+                    Download .zip
+                  </a>
                 </div>
                 <ol className="list-decimal pl-4 space-y-1 text-slate-500 dark:text-zinc-400">
                   <li>
-                    Open <code className="text-slate-700 dark:text-zinc-200">chrome://extensions</code> and enable{' '}
-                    <strong>Developer mode</strong>.
+                    Download &amp; unzip the extension above, open{' '}
+                    <code className="text-slate-700 dark:text-zinc-200">chrome://extensions</code>,
+                    and enable <strong>Developer mode</strong>.
                   </li>
                   <li>
-                    Click <strong>Load unpacked</strong> and select the{' '}
-                    <code className="text-emerald-600 dark:text-emerald-300">/extension</code> folder in this repository.
+                    Click <strong>Load unpacked</strong> and select the unzipped folder.
                   </li>
                   <li>
-                    Open any Codeforces problem in Chrome, click the CFCollab extension icon, enter
-                    Room ID <code className="text-emerald-600 dark:text-emerald-300">{roomId}</code>, and click{' '}
+                    Open any Codeforces problem while this room tab is open and click{' '}
                     <strong>Send Problem to Room</strong>.
                   </li>
                 </ol>

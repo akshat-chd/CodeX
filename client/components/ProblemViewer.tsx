@@ -1,22 +1,47 @@
 'use client';
 
-import { BookOpen, Clock, ExternalLink, FileEdit, HardDrive, Sparkles } from 'lucide-react';
+import { useMemo } from 'react';
+import {
+  Bookmark,
+  BookOpen,
+  Clock,
+  Download,
+  ExternalLink,
+  FileEdit,
+  HardDrive,
+  Sparkles,
+} from 'lucide-react';
+import { API_URL, getPublicApiOrigin } from '@/lib/constants';
 import MathHtml from './MathHtml';
 import { ProblemData } from '@/types/room';
 
 interface ProblemViewerProps {
+  roomId: string;
   problem: ProblemData | null;
   isLoading: boolean;
   onQuickLoad: (problemId: string) => void;
   onOpenManualModal: () => void;
 }
 
+export function buildImportBookmarklet(roomId: string): string {
+  const origin = getPublicApiOrigin();
+  const actionUrl = `${origin}/api/rooms/${encodeURIComponent(roomId)}/problem`;
+  // Uses form-action POST so it works even under Codeforces' strict connect-src CSP
+  const js = `(function(){var e=document.querySelector('.problem-statement');if(!e){alert('Open a Codeforces problem page first.');return;}var f=document.createElement('form');f.method='POST';f.action=${JSON.stringify(
+    actionUrl
+  )};f.target='_blank';var add=function(k,v){var i=document.createElement('input');i.type='hidden';i.name=k;i.value=v;f.appendChild(i);};add('rawHtml',e.outerHTML);add('url',location.href);add('source','extension');add('closePopup','1');document.body.appendChild(f);f.submit();f.remove();})();`;
+  return `javascript:${encodeURIComponent(js)}`;
+}
+
 export default function ProblemViewer({
+  roomId,
   problem,
   isLoading,
   onQuickLoad,
   onOpenManualModal,
 }: ProblemViewerProps) {
+  const bookmarkletHref = useMemo(() => buildImportBookmarklet(roomId), [roomId]);
+
   if (isLoading) {
     return (
       <div className="h-full flex flex-col items-center justify-center p-6 text-center text-slate-500 dark:text-zinc-400">
@@ -33,7 +58,7 @@ export default function ProblemViewer({
 
   if (!problem) {
     return (
-      <div className="h-full flex flex-col items-center justify-center p-6 text-center">
+      <div className="h-full overflow-y-auto flex flex-col items-center justify-center p-6 text-center">
         <div className="h-12 w-12 rounded-2xl bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 flex items-center justify-center mb-4">
           <BookOpen className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
         </div>
@@ -41,8 +66,9 @@ export default function ProblemViewer({
           No Problem Loaded
         </h3>
         <p className="text-xs text-slate-500 dark:text-zinc-400 max-w-xs mt-1.5 leading-relaxed">
-          Enter a Codeforces ID (like <code className="text-emerald-600 dark:text-emerald-400 font-mono">1900A</code>) or
-          URL in the top bar, or import via the Chrome extension.
+          Enter a Codeforces ID (like{' '}
+          <code className="text-emerald-600 dark:text-emerald-400 font-mono">1900A</code>) or URL
+          above, or use the zero-install bookmarklet below.
         </p>
 
         <div className="flex flex-wrap items-center justify-center gap-2 mt-5">
@@ -57,6 +83,35 @@ export default function ProblemViewer({
               Try {sampleId}
             </button>
           ))}
+        </div>
+
+        {/* Zero-Install Bookmarklet + Extension Zip */}
+        <div className="mt-6 w-full max-w-sm p-3.5 rounded-xl bg-slate-50 dark:bg-[#11141a] border border-slate-200 dark:border-zinc-800 space-y-2.5 text-left">
+          <div className="text-[11px] font-semibold text-slate-700 dark:text-zinc-200">
+            1-Click Import (No Extension Unpacking Needed)
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed">
+            Drag this button to your bookmarks bar once. Click it on any Codeforces problem to send
+            it straight into room <code className="font-mono text-emerald-600 dark:text-emerald-400">{roomId}</code>:
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <a
+              href={bookmarkletHref}
+              onClick={(e) => e.preventDefault()}
+              title="Drag this button to your browser Bookmarks Bar"
+              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white dark:text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-grab active:cursor-grabbing"
+            >
+              <Bookmark className="h-3 w-3" />
+              Send to Room {roomId}
+            </a>
+            <a
+              href={`${API_URL}/api/extension/download`}
+              className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-800 text-xs text-slate-600 dark:text-zinc-300 inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Download className="h-3 w-3" />
+              Extension .zip
+            </a>
+          </div>
         </div>
 
         <button

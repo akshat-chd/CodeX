@@ -2,9 +2,11 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { io, Socket } from 'socket.io-client';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
-import { BookOpen, PenTool, Sparkles } from 'lucide-react';
+import { AlertCircle, ArrowLeft, BookOpen, PenTool, Plus, Sparkles } from 'lucide-react';
 import {
   API_URL,
   getSocketUrl,
@@ -49,7 +51,9 @@ interface RoomWorkspaceProps {
 }
 
 export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
+  const router = useRouter();
   const { theme, toggleTheme } = useTheme();
+  const [roomStatus, setRoomStatus] = useState<'checking' | 'ready' | 'not-found'>('checking');
   const [userProfile, setUserProfile] = useState<{
     userId: string;
     name: string;
@@ -112,7 +116,23 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
   }, []);
 
   useEffect(() => {
-    if (!userProfile) return;
+    let cancelled = false;
+    setRoomStatus('checking');
+    fetch(`${API_URL}/api/rooms/${encodeURIComponent(roomId)}`)
+      .then((res) => {
+        if (cancelled) return;
+        setRoomStatus(res.ok ? 'ready' : 'not-found');
+      })
+      .catch(() => {
+        if (!cancelled) setRoomStatus('not-found');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [roomId]);
+
+  useEffect(() => {
+    if (!userProfile || roomStatus !== 'ready') return;
 
     const sock = io(getSocketUrl(), {
       transports: ['websocket', 'polling'],
@@ -127,6 +147,10 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
         name: userProfile.name,
         color: userProfile.color,
       });
+    });
+
+    sock.on('room:not-found', () => {
+      setRoomStatus('not-found');
     });
 
     sock.on('disconnect', () => {
@@ -205,7 +229,7 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
       setSocket(null);
       setSocketConnected(false);
     };
-  }, [roomId, userProfile, showToast]);
+  }, [roomId, userProfile, roomStatus, showToast]);
 
   const handleSaveJoinName = (e: React.FormEvent) => {
     e.preventDefault();
@@ -307,10 +331,58 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
     }
   };
 
-  if (!userProfile) {
+  const handleCreateNewRoom = async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/rooms`, { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.roomId) {
+        router.push(`/room/${encodeURIComponent(data.roomId)}`);
+      }
+    } catch {
+      showToast('Failed to create a new room');
+    }
+  };
+
+  if (!userProfile || roomStatus === 'checking') {
     return (
       <div className="h-screen bg-slate-50 dark:bg-[#0d1015] flex items-center justify-center text-xs text-slate-400 dark:text-zinc-400">
-        Loading workspace...
+        Verifying room...
+      </div>
+    );
+  }
+
+  if (roomStatus === 'not-found') {
+    return (
+      <div className="h-screen bg-slate-50 dark:bg-[#0d1015] text-slate-900 dark:text-zinc-100 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white dark:bg-[#11141a] border border-slate-200 dark:border-zinc-800 rounded-2xl p-6 shadow-xl text-center space-y-4">
+          <div className="mx-auto h-11 w-11 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 flex items-center justify-center">
+            <AlertCircle className="h-5 w-5 text-rose-500" />
+          </div>
+          <div className="space-y-1.5">
+            <h2 className="text-base font-semibold">Room Not Found</h2>
+            <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
+              Room <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-900 font-mono text-rose-500">{roomId}</code>{' '}
+              does not exist or expired due to inactivity. Ask your teammate for a valid invite link or create a new room.
+            </p>
+          </div>
+          <div className="flex items-center justify-center gap-2.5 pt-1">
+            <Link
+              href="/"
+              className="px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 border border-slate-200 dark:border-zinc-700 text-xs font-medium flex items-center gap-1.5 transition-colors"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Back to Home
+            </Link>
+            <button
+              type="button"
+              onClick={handleCreateNewRoom}
+              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white dark:text-zinc-950 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Create New Room
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
@@ -377,6 +449,7 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
             <div className="flex-1 min-h-0 relative">
               {leftTab === 'problem' ? (
                 <ProblemViewer
+                  roomId={roomId}
                   problem={problem}
                   isLoading={isFetchingProblem}
                   onQuickLoad={handleFetchProblem}

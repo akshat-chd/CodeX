@@ -36,12 +36,15 @@ services:
     restart: unless-stopped
     expose:
       - "4000"
+    volumes:
+      - ./extension:/app/extension:ro
     environment:
       - PORT=4000
       - CLIENT_ORIGIN=${CLIENT_ORIGIN:-*}
       - RUNNER_PROVIDER=piston
       - PISTON_API_URL=http://piston:2000/api/v2/execute
       - DISABLE_LOCAL_FALLBACK=true
+      - MAX_CONCURRENT_EXECUTIONS=2
     depends_on:
       - piston
 

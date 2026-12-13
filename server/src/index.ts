@@ -1,10 +1,12 @@
 import 'dotenv/config';
+import fs from 'fs';
 import http from 'http';
-import express, { Request, Response } from 'express';
+import path from 'path';
+import express, { NextFunction, Request, Response } from 'express';
 import cors from 'cors';
 import { Server as SocketIOServer } from 'socket.io';
 import { WebSocketServer } from 'ws';
-import { setContentInitializor, setupWSConnection } from 'y-websocket/bin/utils';
+import { docs as yjsDocs, setContentInitializor, setupWSConnection } from 'y-websocket/bin/utils';
 import { STARTER_TEMPLATES } from './constants';
 import { InMemoryRoomStore, RoomStore } from './store/RoomStore';
 import {
@@ -14,15 +16,20 @@ import {
   fetchProblemMetadataFromApi,
   parseCodeforcesHtml,
   parseCodeforcesTarget,
+  sanitizeProblemHtml,
 } from './services/cfParser';
 import { createCodeRunner } from './services/codeRunner';
 import { registerSocketHandlers } from './socket/registerSocketHandlers';
+import { createZipFromDirectory } from './utils/zipBuilder';
 import { Language, ProblemData, RoomState, TestCase } from './types';
 
 const PORT = Number(process.env.PORT || 4000);
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || 'http://localhost:3000';
+const ROOM_IDLE_TTL_MS = Number(process.env.ROOM_IDLE_TTL_MINUTES || 720) * 60 * 1000;
 
 const app = express();
+app.set('trust proxy', true);
+
 const allowedOrigins = new Set([CLIENT_ORIGIN, 'http://localhost:3000', 'http://127.0.0.1:3000']);
 const corsOriginCheck = (
   origin: string | undefined,
@@ -48,12 +55,38 @@ app.use(
   })
 );
 app.use(express.json({ limit: '5mb' }));
+app.use(express.urlencoded({ extended: true, limit: '5mb' }));
+
+// Simple sliding-window rate limiter to protect EC2 CPU/memory on code execution & fetching
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const hits = new Map<string, number[]>();
+  return (req: Request, res: Response, next: NextFunction) => {
+    const key = req.ip || 'unknown';
+    const now = Date.now();
+    const recent = (hits.get(key) || []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= maxRequests) {
+      res.status(429).json({
+        error: 'Too many requests. Please wait a few seconds before trying again.',
+      });
+      return;
+    }
+    recent.push(now);
+    hits.set(key, recent);
+    next();
+  };
+}
+
+const executeLimiter = createRateLimiter(25, 60_000);
+const fetchLimiter = createRateLimiter(30, 60_000);
 
 const httpServer = http.createServer(app);
 
 const io = new SocketIOServer(httpServer, {
   cors: {
-    origin: CLIENT_ORIGIN === '*' ? true : [CLIENT_ORIGIN, 'http://localhost:3000', 'http://127.0.0.1:3000'],
+    origin:
+      CLIENT_ORIGIN === '*'
+        ? true
+        : [CLIENT_ORIGIN, 'http://localhost:3000', 'http://127.0.0.1:3000'],
     methods: ['GET', 'POST'],
     credentials: true,
   },
@@ -78,16 +111,49 @@ setContentInitializor(async (ydoc) => {
 
 // Attach y-websocket on /yjs without interfering with Socket.IO's /socket.io upgrades
 const yjsWss = new WebSocketServer({ noServer: true });
-httpServer.on('upgrade', (req, socket, head) => {
+httpServer.on('upgrade', async (req, socket, head) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   if (url.pathname === '/yjs' || url.pathname.startsWith('/yjs/')) {
+    const rawDocName = url.pathname.replace(/^\/yjs\/?/, '');
+    const docName = decodeURIComponent(rawDocName || '');
+    const room = docName ? await roomStore.getRoom(docName) : undefined;
+    if (socket.destroyed) return;
+    if (!room) {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     yjsWss.handleUpgrade(req, socket, head, (ws) => {
-      const rawDocName = url.pathname.replace(/^\/yjs\/?/, '');
-      const docName = decodeURIComponent(rawDocName || 'default');
       setupWSConnection(ws, req, { docName });
     });
   }
 });
+
+// Periodic cleanup for idle rooms + orphaned in-memory Yjs docs
+const cleanupInterval = setInterval(async () => {
+  try {
+    const removedIds = await roomStore.cleanupIdleRooms(ROOM_IDLE_TTL_MS);
+    for (const roomId of removedIds) {
+      const doc = yjsDocs.get(roomId);
+      if (doc && doc.conns.size === 0) {
+        doc.destroy();
+        yjsDocs.delete(roomId);
+      }
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}, 15 * 60 * 1000);
+cleanupInterval.unref();
+
+function generateUniqueRoomId(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  let result = '';
+  for (let i = 0; i < 8; i++) {
+    result += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return result;
+}
 
 async function applyProblemToRoom(room: RoomState, problem: ProblemData) {
   room.problem = problem;
@@ -114,11 +180,91 @@ async function applyProblemToRoom(room: RoomState, problem: ProblemData) {
   });
 }
 
-app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ ok: true, service: 'cfcollab-server', timestamp: Date.now() });
+app.get('/api/health', async (_req: Request, res: Response) => {
+  const roomIds = await roomStore.listRoomIds();
+  res.json({
+    ok: true,
+    service: 'cfcollab-server',
+    activeRooms: roomIds.length,
+    yjsDocs: yjsDocs.size,
+    timestamp: Date.now(),
+  });
 });
 
-app.post('/api/problem/fetch', async (req: Request, res: Response) => {
+app.post('/api/rooms', async (req: Request, res: Response) => {
+  const requested = typeof req.body?.roomId === 'string' ? req.body.roomId.trim() : '';
+  if (requested && !/^[A-Za-z0-9_-]{4,32}$/.test(requested)) {
+    res.status(400).json({ error: 'Invalid Room ID format.' });
+    return;
+  }
+
+  let roomId = requested || generateUniqueRoomId();
+  while (!requested && (await roomStore.getRoom(roomId))) {
+    roomId = generateUniqueRoomId();
+  }
+
+  const room = await roomStore.createRoom(roomId);
+  res.status(201).json({
+    roomId: room.roomId,
+    createdAt: room.createdAt,
+  });
+});
+
+app.get('/api/rooms/:roomId', async (req: Request, res: Response) => {
+  const roomId = String(req.params.roomId || '').trim();
+  if (!roomId) {
+    res.status(400).json({ exists: false, error: 'Invalid roomId.' });
+    return;
+  }
+
+  const room = await roomStore.getRoom(roomId);
+  if (!room) {
+    res.status(404).json({ exists: false, error: 'Room not found or has expired.' });
+    return;
+  }
+
+  res.json({
+    exists: true,
+    roomId: room.roomId,
+    participantCount: room.participants.length,
+  });
+});
+
+let cachedExtensionZip: Buffer | null = null;
+
+function resolveExtensionDirectory(): string | null {
+  const candidates = [
+    path.resolve(process.cwd(), 'extension'),
+    path.resolve(process.cwd(), '../extension'),
+    path.resolve(__dirname, '../../extension'),
+    path.resolve(__dirname, '../../../extension'),
+    '/app/extension',
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'manifest.json'))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+app.get('/api/extension/download', (_req: Request, res: Response) => {
+  const extDir = resolveExtensionDirectory();
+  if (!extDir) {
+    res.status(404).json({ error: 'Extension files not found on server.' });
+    return;
+  }
+
+  if (!cachedExtensionZip || process.env.NODE_ENV !== 'production') {
+    cachedExtensionZip = createZipFromDirectory(extDir);
+  }
+
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', 'attachment; filename="cfcollab-extension.zip"');
+  res.send(cachedExtensionZip);
+});
+
+app.post('/api/problem/fetch', fetchLimiter, async (req: Request, res: Response) => {
   const { input, roomId } = req.body as { input?: string; roomId?: string };
 
   if (!input || typeof input !== 'string') {
@@ -126,11 +272,19 @@ app.post('/api/problem/fetch', async (req: Request, res: Response) => {
     return;
   }
 
+  let targetRoom: RoomState | undefined;
+  if (roomId) {
+    targetRoom = await roomStore.getRoom(roomId);
+    if (!targetRoom) {
+      res.status(404).json({ error: 'Room does not exist.' });
+      return;
+    }
+  }
+
   try {
     const problem = await fetchCodeforcesProblem(input);
-    if (roomId) {
-      const room = await roomStore.getOrCreateRoom(roomId);
-      await applyProblemToRoom(room, problem);
+    if (targetRoom) {
+      await applyProblemToRoom(targetRoom, problem);
     }
     res.json({ problem });
   } catch (err) {
@@ -159,8 +313,7 @@ app.post('/api/problem/fetch', async (req: Request, res: Response) => {
 });
 
 /**
- * Push parsed or manually entered problem JSON into a room.
- * Supports both the frontend Cloudflare-fallback modal and future companion Chrome extensions.
+ * Push parsed or manually entered problem JSON (or bookmarklet form-POST) into an existing room.
  */
 app.post('/api/rooms/:roomId/problem', async (req: Request, res: Response) => {
   const roomId = String(req.params.roomId || '').trim();
@@ -169,10 +322,18 @@ app.post('/api/rooms/:roomId/problem', async (req: Request, res: Response) => {
     return;
   }
 
+  const room = await roomStore.getRoom(roomId);
+  if (!room) {
+    res.status(404).json({ error: 'Room does not exist or has expired.' });
+    return;
+  }
+
+  const isFormPost = Boolean(req.is('application/x-www-form-urlencoded'));
   const body = (req.body?.problem ?? req.body) as Partial<ProblemData> & {
     problemUrlOrId?: string;
     statementText?: string;
     rawHtml?: string;
+    closePopup?: string;
   };
 
   if (
@@ -215,19 +376,30 @@ app.post('/api/rooms/:roomId/problem', async (req: Request, res: Response) => {
       });
       return;
     }
-    const room = await roomStore.getOrCreateRoom(roomId);
     await applyProblemToRoom(room, parsedFromHtml);
+
+    if (isFormPost || body.closePopup === '1') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(
+        `<!doctype html><html><body style="margin:0;background:#0d1015;color:#34d399;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;text-align:center"><div><h2 style="margin:0 0 8px">Synced to Room ${roomId}</h2><p style="color:#a1a1aa;font-size:13px;margin:0">You can close this tab now.</p></div><script>setTimeout(()=>window.close(),700)</script></body></html>`
+      );
+      return;
+    }
+
     res.json({ problem: parsedFromHtml, testCases: room.testCases });
     return;
   }
 
   const statementHtml = body.statementHtml
-    ? convertCodeforcesMath(body.statementHtml)
+    ? sanitizeProblemHtml(convertCodeforcesMath(body.statementHtml))
     : body.statementText
       ? convertCodeforcesMath(
           body.statementText
             .split(/\n{2,}/)
-            .map((p) => `<p>${p.replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br/>')}</p>`)
+            .map(
+              (p) =>
+                `<p>${p.replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br/>')}</p>`
+            )
             .join('')
         )
       : '<p><em>No problem statement provided.</em></p>';
@@ -254,27 +426,36 @@ app.post('/api/rooms/:roomId/problem', async (req: Request, res: Response) => {
     timeLimit: body.timeLimit?.trim() || '1 second',
     memoryLimit: body.memoryLimit?.trim() || '256 megabytes',
     statementHtml,
-    inputSpecHtml: body.inputSpecHtml ? convertCodeforcesMath(body.inputSpecHtml) : undefined,
-    outputSpecHtml: body.outputSpecHtml ? convertCodeforcesMath(body.outputSpecHtml) : undefined,
-    noteHtml: body.noteHtml ? convertCodeforcesMath(body.noteHtml) : undefined,
+    inputSpecHtml: body.inputSpecHtml
+      ? sanitizeProblemHtml(convertCodeforcesMath(body.inputSpecHtml))
+      : undefined,
+    outputSpecHtml: body.outputSpecHtml
+      ? sanitizeProblemHtml(convertCodeforcesMath(body.outputSpecHtml))
+      : undefined,
+    noteHtml: body.noteHtml
+      ? sanitizeProblemHtml(convertCodeforcesMath(body.noteHtml))
+      : undefined,
     sampleTests,
     source: body.source || 'manual',
   };
 
-  const room = await roomStore.getOrCreateRoom(roomId);
   await applyProblemToRoom(room, problem);
-
   res.json({ problem, testCases: room.testCases });
 });
 
 /**
  * Competitive Companion browser extension webhook endpoint.
- * Accepts Competitive Companion JSON format: { name, group, url, timeLimit, memoryLimit, tests: [{ input, output }] }
  */
 app.post('/api/rooms/:roomId/companion', async (req: Request, res: Response) => {
   const roomId = String(req.params.roomId || '').trim();
   if (!roomId) {
     res.status(400).json({ error: 'Invalid roomId.' });
+    return;
+  }
+
+  const room = await roomStore.getRoom(roomId);
+  if (!room) {
+    res.status(404).json({ error: 'Room does not exist or has expired.' });
     return;
   }
 
@@ -310,6 +491,14 @@ app.post('/api/rooms/:roomId/companion', async (req: Request, res: Response) => 
       }))
     : [];
 
+  const safeGroup = body.group
+    ? `<strong>${body.group.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</strong><br/>`
+    : '';
+  const safeUrl =
+    body.url && /^https?:\/\//i.test(body.url)
+      ? `<a href="${body.url.replace(/"/g, '&quot;')}" target="_blank" rel="noopener noreferrer" class="text-emerald-400 underline">Open full statement on Codeforces</a>`
+      : '';
+
   const problem: ProblemData = {
     contestId: parsedTarget?.contestId,
     index: parsedTarget?.index,
@@ -318,24 +507,16 @@ app.post('/api/rooms/:roomId/companion', async (req: Request, res: Response) => 
     title: body.name?.trim() || 'Competitive Companion Problem',
     timeLimit: timeLimitSec,
     memoryLimit: memoryLimitStr,
-    statementHtml: `<p>${
-      body.group ? `<strong>${body.group}</strong><br/>` : ''
-    }Imported via Competitive Companion. ${
-      body.url
-        ? `<a href="${body.url}" target="_blank" rel="noopener noreferrer" class="text-emerald-400 underline">Open full statement on Codeforces</a>`
-        : ''
-    }</p>`,
+    statementHtml: `<p>${safeGroup}Imported via Competitive Companion. ${safeUrl}</p>`,
     sampleTests,
     source: 'extension',
   };
 
-  const room = await roomStore.getOrCreateRoom(roomId);
   await applyProblemToRoom(room, problem);
-
   res.json({ ok: true, problem, testCases: room.testCases });
 });
 
-app.post('/api/execute', async (req: Request, res: Response) => {
+app.post('/api/execute', executeLimiter, async (req: Request, res: Response) => {
   const { roomId, language, code, testIds } = req.body as {
     roomId?: string;
     language?: Language;
@@ -348,7 +529,12 @@ app.post('/api/execute', async (req: Request, res: Response) => {
     return;
   }
 
-  const room = await roomStore.getOrCreateRoom(roomId);
+  const room = await roomStore.getRoom(roomId);
+  if (!room) {
+    res.status(404).json({ error: 'Room does not exist or has expired.' });
+    return;
+  }
+
   const selectedTests =
     Array.isArray(testIds) && testIds.length > 0
       ? room.testCases.filter((tc) => testIds.includes(tc.id))

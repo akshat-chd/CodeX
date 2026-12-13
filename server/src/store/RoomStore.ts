@@ -2,10 +2,12 @@ import { RoomState, TestCase } from '../types';
 
 export interface RoomStore {
   getRoom(roomId: string): Promise<RoomState | undefined>;
+  createRoom(roomId: string): Promise<RoomState>;
   getOrCreateRoom(roomId: string): Promise<RoomState>;
   saveRoom(room: RoomState): Promise<void>;
   deleteRoom(roomId: string): Promise<void>;
   listRoomIds(): Promise<string[]>;
+  cleanupIdleRooms(idleTtlMs: number): Promise<string[]>;
 }
 
 const DEFAULT_SAMPLE_TEST: TestCase = {
@@ -23,7 +25,7 @@ export class InMemoryRoomStore implements RoomStore {
     return this.rooms.get(roomId);
   }
 
-  async getOrCreateRoom(roomId: string): Promise<RoomState> {
+  async createRoom(roomId: string): Promise<RoomState> {
     const existing = this.rooms.get(roomId);
     if (existing) {
       return existing;
@@ -48,6 +50,10 @@ export class InMemoryRoomStore implements RoomStore {
     return room;
   }
 
+  async getOrCreateRoom(roomId: string): Promise<RoomState> {
+    return this.createRoom(roomId);
+  }
+
   async saveRoom(room: RoomState): Promise<void> {
     room.updatedAt = Date.now();
     this.rooms.set(room.roomId, room);
@@ -59,5 +65,17 @@ export class InMemoryRoomStore implements RoomStore {
 
   async listRoomIds(): Promise<string[]> {
     return Array.from(this.rooms.keys());
+  }
+
+  async cleanupIdleRooms(idleTtlMs: number): Promise<string[]> {
+    const cutoff = Date.now() - idleTtlMs;
+    const removed: string[] = [];
+    for (const [id, room] of this.rooms.entries()) {
+      if (room.participants.length === 0 && room.updatedAt < cutoff) {
+        this.rooms.delete(id);
+        removed.push(id);
+      }
+    }
+    return removed;
   }
 }

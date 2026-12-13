@@ -241,6 +241,29 @@ function restoreMathJaxToLatex($: cheerio.CheerioAPI, root: cheerio.Cheerio<any>
   root.find('mjx-assistive-mml').remove();
 }
 
+function sanitizeDomTree($: cheerio.CheerioAPI, root: cheerio.Cheerio<any>) {
+  root.find('script, iframe, object, embed, style, link, meta, form').remove();
+  root.find('*').each((_idx, el) => {
+    const attribs = (el as unknown as { attribs?: Record<string, string> }).attribs;
+    if (!attribs) return;
+    for (const attr of Object.keys(attribs)) {
+      const lower = attr.toLowerCase();
+      const val = (attribs[attr] || '').trim().toLowerCase();
+      if (lower.startsWith('on') || val.startsWith('javascript:') || val.startsWith('data:text/html')) {
+        $(el).removeAttr(attr);
+      }
+    }
+  });
+}
+
+export function sanitizeProblemHtml(html: string): string {
+  if (!html) return '';
+  const $ = cheerio.load(`<div id="__cf_root">${html}</div>`);
+  const root = $('#__cf_root');
+  sanitizeDomTree($, root);
+  return root.html() || '';
+}
+
 export function parseCodeforcesHtml(
   html: string,
   target: Partial<ParsedTarget> = {},
@@ -255,6 +278,7 @@ export function parseCodeforcesHtml(
   }
 
   restoreMathJaxToLatex($, statementRoot);
+  sanitizeDomTree($, statementRoot);
   absolutizeImages($, statementRoot);
 
   const header = statementRoot.find('.header').first();
