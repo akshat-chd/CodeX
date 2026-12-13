@@ -46,26 +46,28 @@ body {
 
 /* Yjs Monaco remote cursor base styles */
 .yRemoteSelection {
-  background-color: rgba(16, 185, 129, 0.22);
+  background-color: rgba(16, 185, 129, 0.2);
 }
 
 .yRemoteSelectionHead {
   position: relative;
+  display: inline-block;
+  width: 0;
+  height: 1.15em;
+  vertical-align: text-bottom;
   border-left: 2px solid #10b981;
-  border-top: 2px solid #10b981;
-  border-bottom: 2px solid #10b981;
-  height: 100%;
   box-sizing: border-box;
+  pointer-events: none;
 }
 
 .yRemoteSelectionHead::after {
   position: absolute;
-  top: -18px;
+  top: -16px;
   left: -2px;
-  padding: 1px 6px;
+  padding: 1px 5px;
   font-size: 10px;
   font-weight: 600;
-  line-height: 14px;
+  line-height: 13px;
   color: #09090b;
   background-color: #10b981;
   border-radius: 3px 3px 3px 0;

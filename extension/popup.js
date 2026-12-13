@@ -14,6 +14,18 @@ function extractRoomId(raw) {
   return match ? match[1] : trimmed;
 }
 
+function normalizeServerOrigin(raw) {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return 'http://localhost:4000';
+  try {
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+    const parsed = new URL(withProto);
+    return parsed.origin;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
+
 // Restore saved settings
 chrome.storage.local.get(['cfcollab_room', 'cfcollab_server'], (res) => {
   if (res.cfcollab_room) roomInput.value = res.cfcollab_room;
@@ -21,13 +33,18 @@ chrome.storage.local.get(['cfcollab_room', 'cfcollab_server'], (res) => {
 });
 
 sendBtn.addEventListener('click', async () => {
-  const roomId = extractRoomId(roomInput.value);
-  const serverUrl = (serverInput.value || 'http://localhost:4000').trim().replace(/\/+$/, '');
+  const rawServer = serverInput.value || 'http://localhost:4000';
+  const serverUrl = normalizeServerOrigin(rawServer);
+  const roomId = extractRoomId(roomInput.value) || extractRoomId(rawServer);
 
   if (!roomId) {
     showStatus('Please enter a Room ID or invite link.', true);
     return;
   }
+
+  // Keep UI fields clean so user sees normalized values
+  serverInput.value = serverUrl;
+  roomInput.value = roomId;
 
   chrome.storage.local.set({
     cfcollab_room: roomId,

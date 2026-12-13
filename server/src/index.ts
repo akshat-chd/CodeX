@@ -4,7 +4,8 @@ import express, { Request, Response } from 'express';
 import cors from 'cors';
 import { Server as SocketIOServer } from 'socket.io';
 import { WebSocketServer } from 'ws';
-import { setupWSConnection } from 'y-websocket/bin/utils';
+import { setContentInitializor, setupWSConnection } from 'y-websocket/bin/utils';
+import { STARTER_TEMPLATES } from './constants';
 import { InMemoryRoomStore, RoomStore } from './store/RoomStore';
 import {
   CloudflareBlockedError,
@@ -62,6 +63,18 @@ const roomStore: RoomStore = new InMemoryRoomStore();
 const codeRunner = createCodeRunner();
 
 registerSocketHandlers(io, roomStore);
+
+// Initialize starter templates once per room document on the server
+setContentInitializor(async (ydoc) => {
+  ydoc.transact(() => {
+    (['cpp', 'python', 'java'] as const).forEach((lang) => {
+      const ytext = ydoc.getText(`code-${lang}`);
+      if (ytext.length === 0) {
+        ytext.insert(0, STARTER_TEMPLATES[lang]);
+      }
+    });
+  });
+});
 
 // Attach y-websocket on /yjs without interfering with Socket.IO's /socket.io upgrades
 const yjsWss = new WebSocketServer({ noServer: true });

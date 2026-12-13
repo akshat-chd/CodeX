@@ -253,6 +253,17 @@ export default function VoiceControls({
 
   const handleJoinVoice = async () => {
     if (!socket || isJoining || inVoice) return;
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      onToast(
+        'Voice chat requires HTTPS (or localhost). Open CFCollab over HTTPS to enable microphone access.'
+      );
+      return;
+    }
+
     setIsJoining(true);
 
     try {

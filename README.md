@@ -150,3 +150,18 @@ Content-Type: application/json
    ```
 5. Verify `https://cfcollab.yourdomain.com` is live (Caddy provisions HTTPS automatically and proxies `/api/*`, `/socket.io/*`, and `/yjs/*` to `server:4000`).
 6. If using the Chrome extension in production, add `"https://cfcollab.yourdomain.com/*"` to `host_permissions` in `extension/manifest.json` and update the server URL in the extension popup.
+
+---
+
+## Automated CI/CD (GitHub Actions + GHCR → EC2)
+
+[.github/workflows/ci-cd.yml](.github/workflows/ci-cd.yml) runs on every push to `main`:
+1. **CI (`ci`):** Typechecks and builds `server` and `client`.
+2. **Build & Push (`build-and-push`):** Builds Docker images on GitHub runners and pushes `codex-server` and `codex-client` to GitHub Container Registry (`ghcr.io`)—so your EC2 instance never has to run heavy `next build` compiles.
+3. **Deploy (`deploy`):** Pulls the prebuilt images on EC2 and restarts `client` and `server` cleanly (`docker compose up -d --no-build`).
+
+### Required GitHub Repository Secrets
+Add these under **GitHub Repo → Settings → Secrets and variables → Actions → New repository secret**:
+* `EC2_HOST` — Your EC2 public IP or domain (e.g. `13.54.21.205`)
+* `EC2_USER` — `ubuntu`
+* `EC2_SSH_KEY` — Full contents of your `.pem` private key file (`cat ~/Downloads/Key_pair_codex.pem`)

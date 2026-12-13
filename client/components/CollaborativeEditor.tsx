@@ -5,7 +5,7 @@ import Editor, { OnMount } from '@monaco-editor/react';
 import type * as Monaco from 'monaco-editor';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
-import { MonacoBinding } from 'y-monaco';
+import { diffChars } from 'diff';
 import {
   Check,
   Copy,
@@ -13,12 +13,15 @@ import {
   Play,
   RotateCcw,
   Sparkles,
+  Wand2,
 } from 'lucide-react';
 import {
   LANGUAGE_OPTIONS,
   STARTER_TEMPLATES,
   getYjsWsUrl,
 } from '@/lib/constants';
+import { formatCode } from '@/lib/formatCode';
+import { MonacoYjsBinding } from '@/lib/monacoYjsBinding';
 import { ThemeMode } from '@/lib/useTheme';
 import { Language } from '@/types/room';
 
@@ -58,11 +61,12 @@ export default function CollaborativeEditor({
 }: CollaborativeEditorProps) {
   const [editorInstance, setEditorInstance] =
     useState<Monaco.editor.IStandaloneCodeEditor | null>(null);
+  const monacoRef = useRef<typeof Monaco | null>(null);
   const [copied, setCopied] = useState(false);
 
   const ydocRef = useRef<Y.Doc | null>(null);
   const providerRef = useRef<WebsocketProvider | null>(null);
-  const bindingRef = useRef<MonacoBinding | null>(null);
+  const bindingRef = useRef<MonacoYjsBinding | null>(null);
   const styleElRef = useRef<HTMLStyleElement | null>(null);
   const languageRef = useRef<Language>(language);
   languageRef.current = language;
@@ -99,7 +103,7 @@ export default function CollaborativeEditor({
         const label = escapeCssContent(user.name || 'Peer');
         rules.push(`
           .yRemoteSelection-${clientID} {
-            background-color: ${color}30 !important;
+            background-color: ${color}2e !important;
           }
           .yRemoteSelectionHead-${clientID} {
             border-color: ${color} !important;
@@ -141,9 +145,10 @@ export default function CollaborativeEditor({
 
   useEffect(() => {
     const editor = editorInstance;
+    const monaco = monacoRef.current;
     const ydoc = ydocRef.current;
     const provider = providerRef.current;
-    if (!editor || !ydoc || !provider) return;
+    if (!editor || !monaco || !ydoc || !provider) return;
 
     const model = editor.getModel();
     if (!model) return;
@@ -153,37 +158,48 @@ export default function CollaborativeEditor({
 
     const ytext = ydoc.getText(`code-${language}`);
 
-    const ensureStarterTemplate = () => {
-      if (ytext.length === 0) {
-        ydoc.transact(() => {
-          if (ytext.length === 0) {
-            ytext.insert(0, STARTER_TEMPLATES[language]);
-          }
-        }, 'starter-template');
-      }
-    };
-
-    if (provider.synced) {
-      ensureStarterTemplate();
-    } else {
-      const onSync = (isSynced: boolean) => {
-        if (isSynced) {
-          ensureStarterTemplate();
-          provider.off('sync', onSync);
-        }
-      };
-      provider.on('sync', onSync);
-    }
-
-    const binding = new MonacoBinding(
+    const binding = new MonacoYjsBinding(
+      monaco,
       ytext,
       model,
-      new Set([editor]),
+      editor,
       provider.awareness
     );
     bindingRef.current = binding;
 
+    // Fallback starter template only if server didn't initialize (e.g. older server)
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleFallbackIfNeeded = () => {
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      fallbackTimer = setTimeout(() => {
+        const meta = ydoc.getMap('meta');
+        const initKey = `init-${language}`;
+        if (ytext.length === 0 && !meta.get(initKey)) {
+          ydoc.transact(() => {
+            if (ytext.length === 0 && !meta.get(initKey)) {
+              meta.set(initKey, true);
+              ytext.insert(0, STARTER_TEMPLATES[language]);
+            }
+          }, 'starter-template');
+        }
+      }, 350);
+    };
+
+    const onSync = (isSynced: boolean) => {
+      if (isSynced) {
+        scheduleFallbackIfNeeded();
+      }
+    };
+
+    if (provider.synced) {
+      scheduleFallbackIfNeeded();
+    } else {
+      provider.on('sync', onSync);
+    }
+
     return () => {
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      provider.off('sync', onSync);
       binding.destroy();
       if (bindingRef.current === binding) {
         bindingRef.current = null;
@@ -191,19 +207,50 @@ export default function CollaborativeEditor({
     };
   }, [editorInstance, language]);
 
-  const handleEditorMount: OnMount = (editor) => {
+  const handleEditorMount: OnMount = (editor, monaco) => {
+    monacoRef.current = monaco;
     setEditorInstance(editor);
     onCodeGetterReady(() => editor.getValue());
   };
 
-  const handleResetTemplate = () => {
+  const applyMinimalYTextUpdate = (nextCode: string) => {
     const ydoc = ydocRef.current;
     if (!ydoc) return;
     const ytext = ydoc.getText(`code-${language}`);
+    const currentCode = ytext.toString();
+    const normalizedNext = nextCode.replace(/\r\n/g, '\n');
+    if (currentCode === normalizedNext) return;
+
+    const diffs = diffChars(currentCode, normalizedNext);
     ydoc.transact(() => {
-      ytext.delete(0, ytext.length);
-      ytext.insert(0, STARTER_TEMPLATES[language]);
+      let cursor = 0;
+      for (const part of diffs) {
+        if (part.added) {
+          ytext.insert(cursor, part.value);
+          cursor += part.value.length;
+        } else if (part.removed) {
+          ytext.delete(cursor, part.value.length);
+        } else {
+          cursor += part.value.length;
+        }
+      }
     });
+  };
+
+  const handleFormatCode = () => {
+    const current = editorInstance?.getValue() || '';
+    if (!current.trim()) return;
+    const formatted = formatCode(current, language);
+    if (formatted === current.replace(/\r\n/g, '\n')) {
+      onToast('Code is already formatted');
+      return;
+    }
+    applyMinimalYTextUpdate(formatted);
+    onToast('Formatted code');
+  };
+
+  const handleResetTemplate = () => {
+    applyMinimalYTextUpdate(STARTER_TEMPLATES[language]);
     onToast(`Loaded ${language.toUpperCase()} starter template`);
   };
 
@@ -231,7 +278,7 @@ export default function CollaborativeEditor({
     <div className="h-full flex flex-col bg-white dark:bg-[#0d1015] transition-colors duration-200">
       {/* Calm Single-Row Editor Toolbar */}
       <div className="h-11 px-3 border-b border-slate-200 dark:border-zinc-800/80 bg-slate-50/80 dark:bg-[#11141a] flex items-center justify-between gap-2 shrink-0 overflow-x-auto no-scrollbar">
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <select
             aria-label="Programming Language"
             value={language}
@@ -247,12 +294,22 @@ export default function CollaborativeEditor({
 
           <button
             type="button"
+            onClick={handleFormatCode}
+            title="Format code"
+            className="h-7 px-2.5 rounded-lg bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-800 text-xs text-slate-600 dark:text-zinc-300 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Wand2 className="h-3 w-3 text-sky-500" />
+            <span className="hidden sm:inline">Format</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleResetTemplate}
             title="Reset to starter template"
             className="h-7 px-2.5 rounded-lg bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-800 text-xs text-slate-600 dark:text-zinc-300 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
           >
             <RotateCcw className="h-3 w-3 opacity-75" />
-            <span className="hidden md:inline">Template</span>
+            <span className="hidden lg:inline">Template</span>
           </button>
         </div>
 
