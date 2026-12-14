@@ -156,9 +156,23 @@ export default function WhiteboardPane({
       }, 0);
     };
 
+    const handleCleared = () => {
+      isApplyingRemoteRef.current = true;
+      lastSyncedMapRef.current = new Map();
+      excalidrawAPI.updateScene({
+        elements: [],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      setTimeout(() => {
+        isApplyingRemoteRef.current = false;
+      }, 0);
+    };
+
     socket.on('whiteboard:update', handleRemoteUpdate);
+    socket.on('whiteboard:cleared', handleCleared);
     return () => {
       socket.off('whiteboard:update', handleRemoteUpdate);
+      socket.off('whiteboard:cleared', handleCleared);
     };
   }, [socket, excalidrawAPI]);
 

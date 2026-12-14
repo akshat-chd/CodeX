@@ -1,6 +1,7 @@
 import axios, { AxiosError } from 'axios';
 import * as cheerio from 'cheerio';
 import { ProblemData, TestCase } from '../types';
+import { problemCache } from './problemCache';
 
 export interface ParsedTarget {
   contestId: string;
@@ -134,9 +135,16 @@ function isCloudflareChallenge(html: string): boolean {
 }
 
 export interface ProblemMetadata {
+  contestId: string;
+  index: string;
+  problemId: string;
   title: string;
   rating?: number;
   tags?: string[];
+}
+
+export interface ProblemSearchResult extends ProblemMetadata {
+  cached: boolean;
 }
 
 interface CfApiProblem {
@@ -147,8 +155,89 @@ interface CfApiProblem {
   tags?: string[];
 }
 
-let cachedProblemset: { fetchedAt: number; map: Map<string, ProblemMetadata> } | null = null;
+let cachedProblemset: {
+  fetchedAt: number;
+  map: Map<string, ProblemMetadata>;
+  list: ProblemMetadata[];
+} | null = null;
 const PROBLEMSET_CACHE_TTL_MS = 30 * 60 * 1000;
+
+async function ensureProblemsetLoaded(): Promise<typeof cachedProblemset> {
+  if (cachedProblemset && Date.now() - cachedProblemset.fetchedAt <= PROBLEMSET_CACHE_TTL_MS) {
+    return cachedProblemset;
+  }
+
+  const { data } = await axios.get<{
+    status: string;
+    result?: { problems?: CfApiProblem[] };
+  }>('https://codeforces.com/api/problemset.problems', { timeout: 6000 });
+
+  if (data.status === 'OK' && Array.isArray(data.result?.problems)) {
+    const map = new Map<string, ProblemMetadata>();
+    const list: ProblemMetadata[] = [];
+    for (const p of data.result.problems) {
+      if (p.contestId && p.index && p.name) {
+        const contestId = String(p.contestId);
+        const idx = p.index.toUpperCase();
+        const item: ProblemMetadata = {
+          contestId,
+          index: idx,
+          problemId: `${contestId}${idx}`,
+          title: `${idx}. ${p.name}`,
+          rating: p.rating,
+          tags: p.tags,
+        };
+        map.set(`${contestId}:${idx}`, item);
+        list.push(item);
+      }
+    }
+    cachedProblemset = { fetchedAt: Date.now(), map, list };
+  }
+
+  return cachedProblemset;
+}
+
+/**
+ * Searches Codeforces' official unblocked problemset API by ID or title.
+ */
+export async function searchCodeforcesProblems(
+  query: string,
+  cachedIds: Set<string>,
+  limit = 8
+): Promise<ProblemSearchResult[]> {
+  const q = query.trim();
+  if (!q) return [];
+
+  const qUpper = q.toUpperCase().replace(/[\s/_-]+/g, '');
+  const qLower = q.toLowerCase();
+
+  try {
+    const store = await ensureProblemsetLoaded();
+    if (!store) return [];
+
+    const scored: { item: ProblemMetadata; score: number; cached: boolean }[] = [];
+    for (const item of store.list) {
+      const idUpper = item.problemId.toUpperCase();
+      const titleLower = item.title.toLowerCase();
+      const isCached = cachedIds.has(idUpper);
+
+      let score = 0;
+      if (idUpper === qUpper) score = 1000;
+      else if (idUpper.startsWith(qUpper)) score = 600;
+      else if (item.contestId === qUpper) score = 450;
+      else if (titleLower.includes(qLower)) score = 200;
+      else continue;
+
+      if (isCached) score += 150;
+      scored.push({ item, score, cached: isCached });
+    }
+
+    scored.sort((a, b) => b.score - a.score || Number(b.item.contestId) - Number(a.item.contestId));
+    return scored.slice(0, limit).map(({ item, cached }) => ({ ...item, cached }));
+  } catch {
+    return [];
+  }
+}
 
 /**
  * Fetches official problem metadata (title, rating, tags) from Codeforces' JSON API,
@@ -158,31 +247,12 @@ export async function fetchProblemMetadataFromApi(
   contestId: string,
   index: string
 ): Promise<ProblemMetadata | null> {
-  const key = `${contestId}:${index.toUpperCase()}`;
+  const idx = index.toUpperCase();
+  const key = `${contestId}:${idx}`;
 
   try {
-    if (!cachedProblemset || Date.now() - cachedProblemset.fetchedAt > PROBLEMSET_CACHE_TTL_MS) {
-      const { data } = await axios.get<{
-        status: string;
-        result?: { problems?: CfApiProblem[] };
-      }>('https://codeforces.com/api/problemset.problems', { timeout: 6000 });
-
-      if (data.status === 'OK' && Array.isArray(data.result?.problems)) {
-        const map = new Map<string, ProblemMetadata>();
-        for (const p of data.result.problems) {
-          if (p.contestId && p.index && p.name) {
-            map.set(`${p.contestId}:${p.index.toUpperCase()}`, {
-              title: `${p.index.toUpperCase()}. ${p.name}`,
-              rating: p.rating,
-              tags: p.tags,
-            });
-          }
-        }
-        cachedProblemset = { fetchedAt: Date.now(), map };
-      }
-    }
-
-    const fromCache = cachedProblemset?.map.get(key);
+    const store = await ensureProblemsetLoaded();
+    const fromCache = store?.map.get(key);
     if (fromCache) return fromCache;
 
     // Fallback for very recent or gym contests not yet in problemset.problems
@@ -194,12 +264,13 @@ export async function fetchProblemMetadataFromApi(
     });
 
     if (data.status === 'OK' && Array.isArray(data.result?.problems)) {
-      const matched = data.result.problems.find(
-        (p) => p.index?.toUpperCase() === index.toUpperCase()
-      );
+      const matched = data.result.problems.find((p) => p.index?.toUpperCase() === idx);
       if (matched?.name) {
         return {
-          title: `${index.toUpperCase()}. ${matched.name}`,
+          contestId,
+          index: idx,
+          problemId: `${contestId}${idx}`,
+          title: `${idx}. ${matched.name}`,
           rating: matched.rating,
           tags: matched.tags,
         };
@@ -267,7 +338,7 @@ export function sanitizeProblemHtml(html: string): string {
 export function parseCodeforcesHtml(
   html: string,
   target: Partial<ParsedTarget> = {},
-  source: 'codeforces' | 'manual' | 'extension' = 'manual'
+  source: ProblemData['source'] = 'manual'
 ): ProblemData | null {
   if (!html) return null;
 
@@ -362,6 +433,246 @@ export function parseCodeforcesHtml(
   };
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function linesToParagraphHtml(lines: string[]): string {
+  const cleaned = lines.join('\n').trim();
+  if (!cleaned) return '';
+  return convertCodeforcesMath(
+    cleaned
+      .split(/\n{2,}/)
+      .map((block) => `<p>${escapeHtml(block).replace(/\n/g, '<br/>')}</p>`)
+      .join('\n')
+  );
+}
+
+/**
+ * Parses visible text copied straight from a Codeforces problem page (Cmd+A, Cmd+C)
+ * into structured statement sections and sample test cases.
+ */
+export function parseCodeforcesPlainText(
+  rawText: string,
+  target: Partial<ParsedTarget> = {},
+  fallbackTitle?: string
+): ProblemData | null {
+  const normalized = rawText.replace(/\r\n/g, '\n').trim();
+  if (!normalized || normalized.length < 15) return null;
+
+  const lines = normalized.split('\n');
+
+  // Locate "time limit per test" as our strongest anchor for the problem header
+  const timeIdx = lines.findIndex((l) => /^time limit per test$/i.test(l.trim()) || /^time limit per test:/i.test(l.trim()));
+
+  let title = fallbackTitle?.trim() || '';
+  let timeLimit = '1 second';
+  let memoryLimit = '256 megabytes';
+  let bodyStartIdx = 0;
+
+  if (timeIdx !== -1) {
+    // Look just above timeIdx for the problem title (e.g. "A. Cover in Water")
+    for (let i = timeIdx - 1; i >= Math.max(0, timeIdx - 4); i--) {
+      const candidate = lines[i].trim();
+      if (candidate && !/^(PROBLEMS|SUBMIT|STATUS|STANDINGS|CUSTOM TEST|HACKS)$/i.test(candidate)) {
+        title = candidate;
+        break;
+      }
+    }
+
+    const timeLine = lines[timeIdx].trim();
+    if (/^time limit per test:\s*(.+)/i.test(timeLine)) {
+      timeLimit = timeLine.replace(/^time limit per test:\s*/i, '').trim() || timeLimit;
+    } else if (lines[timeIdx + 1]?.trim()) {
+      timeLimit = lines[timeIdx + 1].trim();
+    }
+
+    let cursor = timeIdx + 1;
+    while (cursor < Math.min(lines.length, timeIdx + 12)) {
+      const trimmed = lines[cursor].trim();
+      if (/^memory limit per test$/i.test(trimmed) && lines[cursor + 1]?.trim()) {
+        memoryLimit = lines[cursor + 1].trim();
+        cursor += 2;
+        continue;
+      }
+      if (/^memory limit per test:\s*(.+)/i.test(trimmed)) {
+        memoryLimit = trimmed.replace(/^memory limit per test:\s*/i, '').trim() || memoryLimit;
+        cursor += 1;
+        continue;
+      }
+      if (/^(input|output)$/i.test(trimmed) && /^(standard input|standard output|stdin|stdout)$/i.test((lines[cursor + 1] || '').trim())) {
+        cursor += 2;
+        continue;
+      }
+      if (
+        trimmed === timeLimit ||
+        /^(standard input|standard output)$/i.test(trimmed)
+      ) {
+        cursor += 1;
+        continue;
+      }
+      if (trimmed) break;
+      cursor += 1;
+    }
+    bodyStartIdx = cursor;
+  } else {
+    // No CF header anchor: use first non-empty line if it looks like "A. Title"
+    const firstNonEmptyIdx = lines.findIndex((l) => l.trim().length > 0);
+    if (firstNonEmptyIdx !== -1 && /^[A-Z][0-9]?\.\s+\S+/.test(lines[firstNonEmptyIdx].trim())) {
+      title = lines[firstNonEmptyIdx].trim();
+      bodyStartIdx = firstNonEmptyIdx + 1;
+    }
+  }
+
+  // Stop at Codeforces footer noise if user did Cmd+A on the full page
+  const footerMarkers = [
+    /^Codeforces \(c\) Copyright/i,
+    /^The only programming contests Web 2\.0 platform/i,
+    /^Contest materials$/i,
+    /^Problem tags$/i,
+    /^Virtual participation$/i,
+    /^Submit\?$/i,
+  ];
+  let endIdx = lines.length;
+  for (let i = bodyStartIdx; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (footerMarkers.some((rx) => rx.test(trimmed))) {
+      endIdx = i;
+      break;
+    }
+  }
+
+  const contentLines = lines.slice(bodyStartIdx, endIdx);
+
+  type Section = 'statement' | 'input' | 'output' | 'examples' | 'note';
+  let currentSection: Section = 'statement';
+  const sections: Record<Section, string[]> = {
+    statement: [],
+    input: [],
+    output: [],
+    examples: [],
+    note: [],
+  };
+
+  for (const line of contentLines) {
+    const trimmed = line.trim();
+    if (trimmed === 'Input' && currentSection === 'statement') {
+      currentSection = 'input';
+      continue;
+    }
+    if (trimmed === 'Output' && (currentSection === 'input' || currentSection === 'statement')) {
+      currentSection = 'output';
+      continue;
+    }
+    if (/^Examples?$/i.test(trimmed) && currentSection !== 'examples') {
+      currentSection = 'examples';
+      continue;
+    }
+    if (trimmed === 'Note' && (currentSection === 'examples' || currentSection === 'output')) {
+      currentSection = 'note';
+      continue;
+    }
+    sections[currentSection].push(line);
+  }
+
+  // Parse examples block ("Input", optional "Copy", lines..., "Output", optional "Copy", lines...)
+  const sampleTests: TestCase[] = [];
+  let mode: 'none' | 'in' | 'out' = 'none';
+  let curIn: string[] = [];
+  let curOut: string[] = [];
+
+  const flushSample = () => {
+    const inputVal = curIn.join('\n').replace(/^\n+/, '').trimEnd();
+    const outputVal = curOut.join('\n').replace(/^\n+/, '').trimEnd();
+    if (inputVal || outputVal) {
+      const idx = sampleTests.length + 1;
+      sampleTests.push({
+        id: `sample-${idx}`,
+        name: `Sample ${idx}`,
+        input: inputVal,
+        expectedOutput: outputVal,
+        isSample: true,
+      });
+    }
+    curIn = [];
+    curOut = [];
+  };
+
+  for (const line of sections.examples) {
+    const trimmed = line.trim();
+    if (/^Input$/i.test(trimmed)) {
+      if (mode === 'out' || curIn.length > 0) {
+        flushSample();
+      }
+      mode = 'in';
+      continue;
+    }
+    if (/^Output$/i.test(trimmed)) {
+      mode = 'out';
+      continue;
+    }
+    if (/^Copy$/i.test(trimmed)) {
+      continue;
+    }
+    if (mode === 'in') curIn.push(line);
+    else if (mode === 'out') curOut.push(line);
+  }
+  if (mode !== 'none') {
+    flushSample();
+  }
+
+  const problemId =
+    target.problemId ||
+    (target.contestId && target.index ? `${target.contestId}${target.index}` : 'MANUAL');
+
+  return {
+    contestId: target.contestId,
+    index: target.index,
+    problemId,
+    url: target.url,
+    title: title || (target.index ? `${target.index}. Problem ${problemId}` : 'Imported Problem'),
+    timeLimit,
+    memoryLimit,
+    statementHtml: linesToParagraphHtml(sections.statement) || '<p><em>No problem statement provided.</em></p>',
+    inputSpecHtml: linesToParagraphHtml(sections.input) || undefined,
+    outputSpecHtml: linesToParagraphHtml(sections.output) || undefined,
+    noteHtml: linesToParagraphHtml(sections.note) || undefined,
+    sampleTests,
+    source: 'manual',
+  };
+}
+
+async function fetchHtmlFromUrl(url: string): Promise<string | null> {
+  const response = await axios.get<string>(url, {
+    timeout: 10000,
+    responseType: 'text',
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      Accept:
+        'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      Referer: 'https://codeforces.com/',
+      'Cache-Control': 'no-cache',
+    },
+    validateStatus: (status) => status < 500,
+  });
+
+  if (response.status === 403 || response.status === 429 || response.status >= 400) {
+    return null;
+  }
+
+  const html = response.data;
+  if (!html || isCloudflareChallenge(html)) {
+    return null;
+  }
+  return html;
+}
+
 export async function fetchCodeforcesProblem(rawInput: string): Promise<ProblemData> {
   const target = parseCodeforcesTarget(rawInput);
   if (!target) {
@@ -370,69 +681,50 @@ export async function fetchCodeforcesProblem(rawInput: string): Promise<ProblemD
     );
   }
 
-  let html: string;
-  try {
-    const response = await axios.get<string>(target.url, {
-      timeout: 12000,
-      responseType: 'text',
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        Accept:
-          'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-        Referer: 'https://codeforces.com/',
-        'Cache-Control': 'no-cache',
-      },
-      validateStatus: (status) => status < 500,
-    });
-
-    if (response.status === 403 || response.status === 429) {
-      throw new CloudflareBlockedError(
-        `Codeforces returned HTTP ${response.status} (Cloudflare protection).`,
-        target,
-        response.status
-      );
-    }
-
-    if (response.status >= 400) {
-      throw new Error(`Codeforces returned HTTP ${response.status} for ${target.problemId}.`);
-    }
-
-    html = response.data;
-  } catch (err) {
-    if (err instanceof CloudflareBlockedError) {
-      throw err;
-    }
-    const axiosErr = err as AxiosError;
-    if (axiosErr.response?.status === 403 || axiosErr.response?.status === 429) {
-      throw new CloudflareBlockedError(
-        `Codeforces returned HTTP ${axiosErr.response.status} (Cloudflare protection).`,
-        target,
-        axiosErr.response.status
-      );
-    }
-    throw new Error(
-      `Failed to fetch problem from Codeforces: ${axiosErr.message || 'Network error'}`
-    );
+  // 1. Check shared persistent server cache first (0ms, avoids Cloudflare completely)
+  const cached = problemCache.get(target.problemId);
+  if (cached) {
+    return { ...cached, source: 'cache' };
   }
 
-  if (!html || isCloudflareChallenge(html)) {
-    throw new CloudflareBlockedError(
-      'Codeforces blocked automated access with a Cloudflare challenge.',
-      target,
-      403
-    );
+  // 2. Try primary URL and alternate URL pattern (contest vs problemset)
+  const candidateUrls = [target.url];
+  if (!target.isGym) {
+    const altUrl = target.url.includes('/problemset/')
+      ? `https://codeforces.com/contest/${target.contestId}/problem/${target.index}`
+      : `https://codeforces.com/problemset/problem/${target.contestId}/${target.index}`;
+    if (!candidateUrls.includes(altUrl)) {
+      candidateUrls.push(altUrl);
+    }
   }
 
-  const parsed = parseCodeforcesHtml(html, target, 'codeforces');
-  if (!parsed) {
-    throw new CloudflareBlockedError(
-      'Could not locate problem statement in Codeforces response (possible Cloudflare challenge or unavailable problem).',
-      target,
-      403
-    );
+  for (const url of candidateUrls) {
+    try {
+      const html = await fetchHtmlFromUrl(url);
+      if (!html) continue;
+
+      const parsed = parseCodeforcesHtml(html, target, 'codeforces');
+      if (!parsed) continue;
+
+      const meta = await fetchProblemMetadataFromApi(target.contestId, target.index);
+      if (meta) {
+        parsed.rating = meta.rating;
+        parsed.tags = meta.tags;
+      }
+
+      problemCache.set(parsed);
+      return parsed;
+    } catch (err) {
+      const axiosErr = err as AxiosError;
+      if (axiosErr.code === 'ECONNABORTED') {
+        continue;
+      }
+    }
   }
 
-  return parsed;
+  throw new CloudflareBlockedError(
+    `Codeforces blocked automated access for ${target.problemId} (HTTP 403).`,
+    target,
+    403
+  );
 }

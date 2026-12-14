@@ -38,9 +38,11 @@ services:
       - "4000"
     volumes:
       - ./extension:/app/extension:ro
+      - problem_cache:/app/data/problem-cache
     environment:
       - PORT=4000
       - CLIENT_ORIGIN=${CLIENT_ORIGIN:-*}
+      - PROBLEM_CACHE_DIR=/app/data/problem-cache
       - RUNNER_PROVIDER=piston
       - PISTON_API_URL=http://piston:2000/api/v2/execute
       - DISABLE_LOCAL_FALLBACK=true
@@ -64,3 +66,4 @@ volumes:
   caddy_data:
   caddy_config:
   piston_packages:
+  problem_cache:

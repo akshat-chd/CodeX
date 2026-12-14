@@ -11,7 +11,7 @@ export function useTheme(): {
   toggleTheme: () => void;
   setTheme: (next: ThemeMode) => void;
 } {
-  const [theme, setThemeState] = useState<ThemeMode>('dark');
+  const [theme, setThemeState] = useState<ThemeMode>('light');
 
   const applyTheme = useCallback((mode: ThemeMode) => {
     if (typeof document === 'undefined') return;
@@ -30,7 +30,7 @@ export function useTheme(): {
       typeof window !== 'undefined'
         ? (localStorage.getItem(THEME_STORAGE_KEY) as ThemeMode | null)
         : null;
-    const initial: ThemeMode = stored === 'light' ? 'light' : 'dark';
+    const initial: ThemeMode = stored === 'dark' ? 'dark' : 'light';
     setThemeState(initial);
     applyTheme(initial);
   }, [applyTheme]);

@@ -18,6 +18,7 @@ import {
 import {
   LANGUAGE_OPTIONS,
   STARTER_TEMPLATES,
+  copyToClipboard,
   getYjsWsUrl,
 } from '@/lib/constants';
 import { formatCode } from '@/lib/formatCode';
@@ -27,7 +28,9 @@ import { Language } from '@/types/room';
 
 interface CollaborativeEditorProps {
   roomId: string;
+  userId: string;
   language: Language;
+  readOnly?: boolean;
   theme: ThemeMode;
   onLanguageChange: (lang: Language) => void;
   userName: string;
@@ -47,7 +50,9 @@ function escapeCssContent(str: string): string {
 
 export default function CollaborativeEditor({
   roomId,
+  userId,
   language,
+  readOnly = false,
   theme,
   onLanguageChange,
   userName,
@@ -63,6 +68,7 @@ export default function CollaborativeEditor({
     useState<Monaco.editor.IStandaloneCodeEditor | null>(null);
   const monacoRef = useRef<typeof Monaco | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedOnly, setCopiedOnly] = useState(false);
 
   const ydocRef = useRef<Y.Doc | null>(null);
   const providerRef = useRef<WebsocketProvider | null>(null);
@@ -74,7 +80,9 @@ export default function CollaborativeEditor({
   // Initialize Yjs Doc & WebsocketProvider once per room
   useEffect(() => {
     const ydoc = new Y.Doc();
-    const provider = new WebsocketProvider(getYjsWsUrl(), roomId, ydoc);
+    const provider = new WebsocketProvider(getYjsWsUrl(), roomId, ydoc, {
+      params: { userId },
+    });
 
     ydocRef.current = ydoc;
     providerRef.current = provider;
@@ -132,7 +140,7 @@ export default function CollaborativeEditor({
       providerRef.current = null;
       styleElRef.current = null;
     };
-  }, [roomId]);
+  }, [roomId, userId]);
 
   useEffect(() => {
     const provider = providerRef.current;
@@ -207,6 +215,10 @@ export default function CollaborativeEditor({
     };
   }, [editorInstance, language]);
 
+  useEffect(() => {
+    editorInstance?.updateOptions({ readOnly });
+  }, [editorInstance, readOnly]);
+
   const handleEditorMount: OnMount = (editor, monaco) => {
     monacoRef.current = monaco;
     setEditorInstance(editor);
@@ -254,14 +266,26 @@ export default function CollaborativeEditor({
     onToast(`Loaded ${language.toUpperCase()} starter template`);
   };
 
+  const handleCopyCode = async () => {
+    const code = editorInstance?.getValue() || '';
+    const ok = await copyToClipboard(code);
+    if (ok) {
+      setCopiedOnly(true);
+      setTimeout(() => setCopiedOnly(false), 2000);
+      onToast('Code copied to clipboard.');
+    } else {
+      onToast('Unable to access clipboard. Select code and press Ctrl/Cmd+C.');
+    }
+  };
+
   const handleCopyAndSubmit = async () => {
     const code = editorInstance?.getValue() || '';
-    try {
-      await navigator.clipboard.writeText(code);
+    const ok = await copyToClipboard(code);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
       onToast('Code copied! Opening Codeforces submit page...');
-    } catch {
+    } else {
       onToast('Opening Codeforces submit page...');
     }
 
@@ -276,14 +300,15 @@ export default function CollaborativeEditor({
 
   return (
     <div className="h-full flex flex-col bg-white dark:bg-[#0d1015] transition-colors duration-200">
-      {/* Calm Single-Row Editor Toolbar */}
-      <div className="h-11 px-3 border-b border-slate-200 dark:border-zinc-800/80 bg-slate-50/80 dark:bg-[#11141a] flex items-center justify-between gap-2 shrink-0 overflow-x-auto no-scrollbar">
+      {/* Calm Architectural Editor Toolbar */}
+      <div className="h-11 px-3 border-b border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-[#10151d] flex items-center justify-between gap-2 shrink-0 overflow-x-auto no-scrollbar">
         <div className="flex items-center gap-1.5 shrink-0">
           <select
             aria-label="Programming Language"
             value={language}
+            disabled={readOnly}
             onChange={(e) => onLanguageChange(e.target.value as Language)}
-            className="h-7 px-2.5 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700/80 text-xs font-medium text-slate-700 dark:text-zinc-200 focus:outline-none focus:border-emerald-500 transition-colors cursor-pointer"
+            className="h-7 px-2.5 bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-700 disabled:opacity-60 text-xs font-medium text-slate-800 dark:text-zinc-200 focus:outline-none focus:border-[#4a7eb6] transition-colors cursor-pointer"
           >
             {LANGUAGE_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
@@ -295,22 +320,30 @@ export default function CollaborativeEditor({
           <button
             type="button"
             onClick={handleFormatCode}
+            disabled={readOnly}
             title="Format code"
-            className="h-7 px-2.5 rounded-lg bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-800 text-xs text-slate-600 dark:text-zinc-300 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            className="h-7 px-2.5 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-50 border border-slate-200 dark:border-zinc-800 text-xs text-slate-700 dark:text-zinc-300 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
           >
-            <Wand2 className="h-3 w-3 text-sky-500" />
+            <Wand2 className="h-3 w-3 text-[#4a7eb6]" />
             <span className="hidden sm:inline">Format</span>
           </button>
 
           <button
             type="button"
             onClick={handleResetTemplate}
+            disabled={readOnly}
             title="Reset to starter template"
-            className="h-7 px-2.5 rounded-lg bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-800 text-xs text-slate-600 dark:text-zinc-300 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            className="h-7 px-2.5 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-50 border border-slate-200 dark:border-zinc-800 text-xs text-slate-700 dark:text-zinc-300 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
           >
             <RotateCcw className="h-3 w-3 opacity-75" />
-            <span className="hidden lg:inline">Template</span>
+            <span>Template</span>
           </button>
+
+          {readOnly && (
+            <span className="px-2 py-0.5 border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 text-[10px] font-mono uppercase tracking-wider text-amber-800 dark:text-amber-300 whitespace-nowrap">
+              Host Locked
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -318,7 +351,7 @@ export default function CollaborativeEditor({
             type="button"
             onClick={onRunAll}
             disabled={isExecuting}
-            className="h-7 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed text-white dark:text-zinc-950 font-semibold text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-sm transition-all"
+            className="h-7 px-3 bg-slate-900 hover:bg-[#2c5d94] dark:bg-zinc-100 dark:hover:bg-[#699cd3] disabled:opacity-50 disabled:cursor-not-allowed text-white dark:text-slate-950 font-semibold text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
           >
             <Play className="h-3 w-3 fill-current" />
             <span>{isExecuting ? 'Running...' : 'Run All'}</span>
@@ -326,12 +359,26 @@ export default function CollaborativeEditor({
 
           <button
             type="button"
+            onClick={handleCopyCode}
+            title="Copy code to clipboard"
+            className="h-7 px-2.5 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-800 dark:text-zinc-200 font-medium text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          >
+            {copiedOnly ? (
+              <Check className="h-3.5 w-3.5 text-[#4a7eb6]" />
+            ) : (
+              <Copy className="h-3 w-3" />
+            )}
+            <span>{copiedOnly ? 'Copied' : 'Copy'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleCopyAndSubmit}
             title="Copy code & open Codeforces submit page"
-            className="h-7 px-3 rounded-lg bg-sky-50 hover:bg-sky-100 dark:bg-sky-500/10 dark:hover:bg-sky-500/20 border border-sky-200 dark:border-sky-500/30 text-sky-700 dark:text-sky-300 font-medium text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all"
+            className="h-7 px-3 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-800 dark:text-zinc-200 font-medium text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
           >
             {copied ? (
-              <Check className="h-3.5 w-3.5 text-emerald-500" />
+              <Check className="h-3.5 w-3.5 text-[#4a7eb6]" />
             ) : (
               <Copy className="h-3 w-3" />
             )}
@@ -349,12 +396,13 @@ export default function CollaborativeEditor({
           theme={theme === 'dark' ? 'vs-dark' : 'light'}
           onMount={handleEditorMount}
           loading={
-            <div className="h-full flex items-center justify-center bg-white dark:bg-[#0d1015] text-xs text-slate-400 dark:text-zinc-500 gap-2">
-              <Sparkles className="h-4 w-4 text-emerald-500 animate-pulse" />
+            <div className="h-full flex items-center justify-center bg-white dark:bg-[#0c1016] text-xs text-slate-400 dark:text-zinc-500 gap-2">
+              <Sparkles className="h-4 w-4 text-[#4a7eb6] animate-pulse" />
               Loading collaborative editor...
             </div>
           }
           options={{
+            readOnly,
             fontSize: 13.5,
             lineHeight: 21,
             fontFamily:

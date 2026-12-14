@@ -1,12 +1,37 @@
 {
   "manifest_version": 3,
   "name": "CFCollab Problem Importer",
-  "version": "1.1.0",
-  "description": "Send the active Codeforces problem statement and sample test cases directly into your open CFCollab room in one click.",
+  "version": "2.0.0",
+  "description": "1-click in-page Send to CFCollab button on Codeforces problems—syncs straight into your active room or opens a new room automatically.",
   "permissions": ["activeTab", "scripting", "storage", "tabs"],
   "host_permissions": [
     "http://*/*",
     "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://codeforces.com/contest/*/problem/*",
+        "https://codeforces.com/problemset/problem/*",
+        "https://codeforces.com/gym/*/problem/*",
+        "https://mirror.codeforces.com/*",
+        "https://m1.codeforces.com/*"
+      ],
+      "js": ["content-cf.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "exclude_matches": [
+        "https://*.codeforces.com/*",
+        "https://codeforces.com/*"
+      ],
+      "js": ["content-app.js"],
+      "run_at": "document_idle"
+    }
   ],
   "action": {
     "default_popup": "popup.html",

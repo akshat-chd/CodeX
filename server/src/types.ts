@@ -1,5 +1,7 @@
 export type Language = 'cpp' | 'python' | 'java';
 
+export type RoomVisibility = 'public' | 'private';
+
 export interface TestCase {
   id: string;
   name: string;
@@ -16,12 +18,14 @@ export interface ProblemData {
   title: string;
   timeLimit: string;
   memoryLimit: string;
+  rating?: number;
+  tags?: string[];
   statementHtml: string;
   inputSpecHtml?: string;
   outputSpecHtml?: string;
   noteHtml?: string;
   sampleTests: TestCase[];
-  source: 'codeforces' | 'manual' | 'extension';
+  source: 'codeforces' | 'manual' | 'extension' | 'cache';
 }
 
 export type ExecutionVerdict = 'AC' | 'WA' | 'TLE' | 'RE' | 'CE' | 'ERR';
@@ -47,10 +51,41 @@ export interface RoomParticipant {
   peerId?: string;
   inVoice: boolean;
   muted: boolean;
+  isAdmin: boolean;
+}
+
+export interface JoinRequest {
+  userId: string;
+  socketId: string;
+  name: string;
+  color: string;
+  requestedAt: number;
+}
+
+export interface RoomPublicSummary {
+  roomId: string;
+  name: string;
+  description: string;
+  adminName: string;
+  participantCount: number;
+  maxParticipants: number;
+  problemId?: string;
+  problemTitle?: string;
+  createdAt: number;
 }
 
 export interface RoomState {
   roomId: string;
+  name: string;
+  description: string;
+  visibility: RoomVisibility;
+  adminUserId: string;
+  adminName: string;
+  approvedUserIds: string[];
+  pendingRequests: JoinRequest[];
+  kickedUserIds: string[];
+  editorLocked: boolean;
+  maxParticipants: number;
   problem: ProblemData | null;
   language: Language;
   testCases: TestCase[];

@@ -1,11 +1,17 @@
 import type { Metadata } from 'next';
-import { Inter, JetBrains_Mono } from 'next/font/google';
+import { Inter, JetBrains_Mono, Newsreader } from 'next/font/google';
 import 'katex/dist/katex.min.css';
 import './globals.css';
 
 const inter = Inter({
   subsets: ['latin'],
   variable: '--font-inter',
+});
+
+const newsreader = Newsreader({
+  subsets: ['latin'],
+  weight: ['400', '500', '600'],
+  variable: '--font-serif',
 });
 
 const jetbrainsMono = JetBrains_Mono({
@@ -16,7 +22,10 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: 'CFCollab — Real-Time Collaborative Codeforces Workspace',
   description:
-    'Solve Codeforces problems together in real time with synced Monaco editor, Excalidraw whiteboard, WebRTC voice chat, and test runner with diff viewer.',
+    'Collaborative Codeforces rooms with real-time editing, shared whiteboard, and live test execution.',
+  other: {
+    'cfcollab-app': '1',
+  },
 };
 
 export default function RootLayout({
@@ -28,9 +37,9 @@ export default function RootLayout({
     <html
       lang="en"
       suppressHydrationWarning
-      className={`dark ${inter.variable} ${jetbrainsMono.variable}`}
+      className={`${inter.variable} ${newsreader.variable} ${jetbrainsMono.variable}`}
     >
-      <body className="bg-slate-50 text-slate-900 dark:bg-[#0d1015] dark:text-zinc-100 font-sans antialiased transition-colors duration-200">
+      <body className="bg-white text-slate-900 dark:bg-[#0c1016] dark:text-zinc-100 font-sans antialiased transition-colors duration-200">
         {children}
       </body>
     </html>

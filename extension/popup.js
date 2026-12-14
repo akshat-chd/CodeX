@@ -1,6 +1,7 @@
 const roomInput = document.getElementById('roomInput');
 const serverInput = document.getElementById('serverInput');
 const sendBtn = document.getElementById('sendBtn');
+const createBtn = document.getElementById('createBtn');
 const statusEl = document.getElementById('status');
 
 function showStatus(msg, isError) {
@@ -52,13 +53,40 @@ chrome.tabs.query({}, (tabs) => {
   });
 });
 
+async function extractActiveProblemHtml() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id) {
+    throw new Error('No active browser tab found.');
+  }
+
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: () => {
+      const el = document.querySelector('.problem-statement');
+      if (!el) return null;
+      return {
+        rawHtml: el.outerHTML,
+        url: window.location.href,
+      };
+    },
+  });
+
+  const payload = results?.[0]?.result;
+  if (!payload?.rawHtml) {
+    throw new Error(
+      'Could not find a Codeforces problem on this tab. Open a Codeforces problem page first.'
+    );
+  }
+  return payload;
+}
+
 sendBtn.addEventListener('click', async () => {
   const rawServer = serverInput.value || 'http://localhost:4000';
   const serverUrl = normalizeServerOrigin(rawServer);
   const roomId = extractRoomId(roomInput.value) || extractRoomId(rawServer);
 
   if (!roomId) {
-    showStatus('Please enter a Room ID or keep a CFCollab room tab open.', true);
+    showStatus('No open room detected. Enter a Room ID or click "Create New Room & Open".', true);
     return;
   }
 
@@ -71,34 +99,12 @@ sendBtn.addEventListener('click', async () => {
   });
 
   sendBtn.disabled = true;
+  createBtn.disabled = true;
   sendBtn.textContent = 'Extracting...';
   statusEl.className = 'status';
 
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id) {
-      throw new Error('No active browser tab found.');
-    }
-
-    const results = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: () => {
-        const el = document.querySelector('.problem-statement');
-        if (!el) return null;
-        return {
-          rawHtml: el.outerHTML,
-          url: window.location.href,
-        };
-      },
-    });
-
-    const payload = results?.[0]?.result;
-    if (!payload?.rawHtml) {
-      throw new Error(
-        'Could not find a Codeforces problem on this tab. Open a Codeforces problem page first.'
-      );
-    }
-
+    const payload = await extractActiveProblemHtml();
     sendBtn.textContent = 'Syncing to room...';
 
     const resp = await fetch(`${serverUrl}/api/rooms/${encodeURIComponent(roomId)}/problem`, {
@@ -127,6 +133,54 @@ sendBtn.addEventListener('click', async () => {
     showStatus(err?.message || 'Failed to import problem.', true);
   } finally {
     sendBtn.disabled = false;
+    createBtn.disabled = false;
     sendBtn.textContent = 'Send Problem to Room';
+  }
+});
+
+createBtn.addEventListener('click', async () => {
+  const rawServer = serverInput.value || 'http://localhost:4000';
+  const serverUrl = normalizeServerOrigin(rawServer);
+  serverInput.value = serverUrl;
+
+  sendBtn.disabled = true;
+  createBtn.disabled = true;
+  createBtn.textContent = 'Creating room...';
+  statusEl.className = 'status';
+
+  try {
+    const payload = await extractActiveProblemHtml();
+    const stored = await chrome.storage.local.get(['cfcollab_user_id', 'cfcollab_user_name']);
+
+    const resp = await fetch(`${serverUrl}/api/rooms/quick-import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rawHtml: payload.rawHtml,
+        url: payload.url,
+        adminUserId: stored.cfcollab_user_id,
+        adminName: stored.cfcollab_user_name,
+      }),
+    });
+
+    const data = await resp.json();
+    if (!resp.ok || !data.roomId) {
+      throw new Error(data.error || `Server responded with ${resp.status}`);
+    }
+
+    await chrome.storage.local.set({
+      cfcollab_room: data.roomId,
+      cfcollab_server: serverUrl,
+    });
+    roomInput.value = data.roomId;
+
+    await chrome.tabs.create({ url: `${serverUrl}/room/${encodeURIComponent(data.roomId)}` });
+    showStatus(`Created room ${data.roomId} with problem loaded!`, false);
+  } catch (err) {
+    showStatus(err?.message || 'Failed to create room.', true);
+  } finally {
+    sendBtn.disabled = false;
+    createBtn.disabled = false;
+    createBtn.textContent = 'Create New Room & Open';
   }
 });

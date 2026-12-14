@@ -6,7 +6,17 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { io, Socket } from 'socket.io-client';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
-import { AlertCircle, ArrowLeft, BookOpen, PenTool, Plus, Sparkles } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  BookOpen,
+  Check,
+  Clock,
+  FileEdit,
+  Lock,
+  PenTool,
+  Plus,
+} from 'lucide-react';
 import {
   API_URL,
   getSocketUrl,
@@ -16,10 +26,13 @@ import {
 } from '@/lib/constants';
 import { useTheme } from '@/lib/useTheme';
 import {
+  JoinRequest,
   Language,
   ProblemData,
+  RoomCheckResponse,
   RoomParticipant,
   RoomStatePayload,
+  RoomVisibility,
   TestCase,
   TestExecutionResult,
 } from '@/types/room';
@@ -27,12 +40,14 @@ import TopNavbar from './TopNavbar';
 import ProblemViewer from './ProblemViewer';
 import TestCasesPanel from './TestCasesPanel';
 import ManualProblemModal from './ManualProblemModal';
+import AdminDrawer from './AdminDrawer';
+import BrandMark from './BrandMark';
 
 const CollaborativeEditor = dynamic(() => import('./CollaborativeEditor'), {
   ssr: false,
   loading: () => (
-    <div className="h-full flex items-center justify-center bg-white dark:bg-[#0d1015] text-xs text-slate-400 dark:text-zinc-500">
-      Initializing Monaco Editor...
+    <div className="h-full flex items-center justify-center bg-white dark:bg-[#0c1016] text-xs text-slate-400 dark:text-zinc-500">
+      Initializing Editor...
     </div>
   ),
 });
@@ -40,8 +55,8 @@ const CollaborativeEditor = dynamic(() => import('./CollaborativeEditor'), {
 const WhiteboardPane = dynamic(() => import('./WhiteboardPane'), {
   ssr: false,
   loading: () => (
-    <div className="h-full flex items-center justify-center bg-white dark:bg-[#0d1015] text-xs text-slate-400 dark:text-zinc-500">
-      Loading Excalidraw Whiteboard...
+    <div className="h-full flex items-center justify-center bg-white dark:bg-[#0c1016] text-xs text-slate-400 dark:text-zinc-500">
+      Loading Whiteboard...
     </div>
   ),
 });
@@ -50,16 +65,29 @@ interface RoomWorkspaceProps {
   roomId: string;
 }
 
+type RoomAccessState =
+  | 'checking'
+  | 'needs-name'
+  | 'waiting-approval'
+  | 'declined'
+  | 'kicked'
+  | 'full'
+  | 'closed'
+  | 'not-found'
+  | 'ready';
+
 export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
   const router = useRouter();
   const { theme, toggleTheme } = useTheme();
-  const [roomStatus, setRoomStatus] = useState<'checking' | 'ready' | 'not-found'>('checking');
+  const [roomStatus, setRoomStatus] = useState<RoomAccessState>('checking');
+  const [roomMeta, setRoomMeta] = useState<RoomCheckResponse | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string>('');
+
   const [userProfile, setUserProfile] = useState<{
     userId: string;
     name: string;
     color: string;
   } | null>(null);
-  const [needsNamePrompt, setNeedsNamePrompt] = useState(false);
   const [nameInput, setNameInput] = useState('');
 
   const [socket, setSocket] = useState<Socket | null>(null);
@@ -67,6 +95,17 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
   const [yjsStatus, setYjsStatus] = useState<'connected' | 'connecting' | 'disconnected'>(
     'connecting'
   );
+
+  // Room metadata & admin state
+  const [roomName, setRoomName] = useState(`Room ${roomId}`);
+  const [roomDescription, setRoomDescription] = useState('');
+  const [visibility, setVisibility] = useState<RoomVisibility>('public');
+  const [adminUserId, setAdminUserId] = useState('');
+  const [adminName, setAdminName] = useState('Host');
+  const [editorLocked, setEditorLocked] = useState(false);
+  const [maxParticipants, setMaxParticipants] = useState(8);
+  const [pendingRequests, setPendingRequests] = useState<JoinRequest[]>([]);
+  const [adminDrawerOpen, setAdminDrawerOpen] = useState(false);
 
   const [leftTab, setLeftTab] = useState<'problem' | 'whiteboard'>('problem');
   const [problem, setProblem] = useState<ProblemData | null>(null);
@@ -91,6 +130,8 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
     problemId?: string;
     url?: string;
     title?: string;
+    rating?: number;
+    tags?: string[];
   } | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
@@ -102,62 +143,149 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => {
       setToast(null);
-    }, 3200);
+    }, 3400);
   }, []);
 
+  // 1. Load user identity; if visiting invite link with no display name yet, prompt first
   useEffect(() => {
     const profile = getOrCreateUserProfile();
+    setUserProfile(profile);
     const storedName = getStoredDisplayName();
     if (!storedName) {
-      setNeedsNamePrompt(true);
       setNameInput('');
     }
-    setUserProfile(profile);
   }, []);
 
+  // 2. Verify room existence & access status
   useEffect(() => {
+    if (!userProfile) return;
     let cancelled = false;
-    setRoomStatus('checking');
-    fetch(`${API_URL}/api/rooms/${encodeURIComponent(roomId)}`)
-      .then((res) => {
+    const storedName = getStoredDisplayName();
+
+    fetch(
+      `${API_URL}/api/rooms/${encodeURIComponent(roomId)}?userId=${encodeURIComponent(
+        userProfile.userId
+      )}`
+    )
+      .then(async (res) => {
         if (cancelled) return;
-        setRoomStatus(res.ok ? 'ready' : 'not-found');
+        if (!res.ok) {
+          setRoomStatus('not-found');
+          return;
+        }
+        const meta: RoomCheckResponse = await res.json();
+        if (cancelled) return;
+        setRoomMeta(meta);
+        if (meta.name) setRoomName(meta.name);
+        if (meta.description) setRoomDescription(meta.description);
+        if (meta.visibility) setVisibility(meta.visibility);
+        if (meta.adminName) setAdminName(meta.adminName);
+        if (meta.maxParticipants) setMaxParticipants(meta.maxParticipants);
+
+        if (meta.isKicked) {
+          setRoomStatus('kicked');
+          setStatusMessage('You were removed from this room by the host.');
+          return;
+        }
+        if (meta.isFull && !meta.isAdmin) {
+          setRoomStatus('full');
+          setStatusMessage(
+            `This room is at full capacity (${meta.maxParticipants} members).`
+          );
+          return;
+        }
+        if (!storedName) {
+          setRoomStatus('needs-name');
+          return;
+        }
+        setRoomStatus(meta.requiresApproval ? 'waiting-approval' : 'ready');
       })
       .catch(() => {
         if (!cancelled) setRoomStatus('not-found');
       });
+
     return () => {
       cancelled = true;
     };
-  }, [roomId]);
+  }, [roomId, userProfile]);
+
+  // 3. Connect Socket.IO when ready OR waiting in private lobby
+  const shouldConnectSocket =
+    Boolean(userProfile) &&
+    (roomStatus === 'ready' || roomStatus === 'waiting-approval');
 
   useEffect(() => {
-    if (!userProfile || roomStatus !== 'ready') return;
+    if (!userProfile || !shouldConnectSocket) return;
 
     const sock = io(getSocketUrl(), {
       transports: ['websocket', 'polling'],
     });
     setSocket(sock);
 
-    sock.on('connect', () => {
-      setSocketConnected(true);
+    const emitJoin = () => {
       sock.emit('room:join', {
         roomId,
         userId: userProfile.userId,
         name: userProfile.name,
         color: userProfile.color,
       });
-    });
+    };
 
-    sock.on('room:not-found', () => {
-      setRoomStatus('not-found');
+    sock.on('connect', () => {
+      setSocketConnected(true);
+      emitJoin();
     });
 
     sock.on('disconnect', () => {
       setSocketConnected(false);
     });
 
+    sock.on('room:not-found', () => {
+      setRoomStatus('not-found');
+    });
+
+    sock.on('room:approval-required', (info: { name?: string; adminName?: string }) => {
+      if (info.name) setRoomName(info.name);
+      if (info.adminName) setAdminName(info.adminName);
+      setRoomStatus('waiting-approval');
+    });
+
+    sock.on('room:join-approved', () => {
+      setRoomStatus('ready');
+      emitJoin();
+      showToast('Host approved your request. Entering room...');
+    });
+
+    sock.on('room:join-declined', () => {
+      setRoomStatus('declined');
+      setStatusMessage('The host declined your request to join this private room.');
+    });
+
+    sock.on('room:kicked', ({ reason }: { reason?: string }) => {
+      setRoomStatus('kicked');
+      setStatusMessage(reason || 'You were removed from this room by the host.');
+    });
+
+    sock.on('room:full', ({ maxParticipants: cap }: { maxParticipants: number }) => {
+      setRoomStatus('full');
+      setStatusMessage(`This room is at capacity (${cap} members).`);
+    });
+
+    sock.on('room:closed', ({ reason }: { reason?: string }) => {
+      setRoomStatus('closed');
+      setStatusMessage(reason || 'This room was closed by the host.');
+    });
+
     sock.on('room:state', (state: RoomStatePayload) => {
+      setRoomStatus('ready');
+      setRoomName(state.name || `Room ${roomId}`);
+      setRoomDescription(state.description || '');
+      setVisibility(state.visibility || 'public');
+      setAdminUserId(state.adminUserId || '');
+      setAdminName(state.adminName || 'Host');
+      setEditorLocked(Boolean(state.editorLocked));
+      setMaxParticipants(state.maxParticipants || 8);
+      setPendingRequests(state.pendingRequests || []);
       setProblem(state.problem);
       setLanguage(state.language || 'cpp');
       setTestCases(state.testCases || []);
@@ -171,6 +299,31 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
     sock.on('room:participants', (list: RoomParticipant[]) => {
       setParticipants(list);
     });
+
+    sock.on('admin:pending-requests', (reqs: JoinRequest[]) => {
+      setPendingRequests(Array.isArray(reqs) ? reqs : []);
+    });
+
+    sock.on(
+      'room:settings-updated',
+      (settings: {
+        name: string;
+        description: string;
+        visibility: RoomVisibility;
+        adminUserId: string;
+        adminName: string;
+        editorLocked: boolean;
+        maxParticipants: number;
+      }) => {
+        setRoomName(settings.name);
+        setRoomDescription(settings.description);
+        setVisibility(settings.visibility);
+        setAdminUserId(settings.adminUserId);
+        setAdminName(settings.adminName);
+        setEditorLocked(settings.editorLocked);
+        setMaxParticipants(settings.maxParticipants);
+      }
+    );
 
     sock.on('code:language-change', ({ language: nextLang }: { language: Language }) => {
       setLanguage(nextLang);
@@ -224,12 +377,17 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
       }
     );
 
+    sock.on('whiteboard:cleared', () => {
+      setWhiteboardElements([]);
+      showToast('Host cleared the whiteboard.');
+    });
+
     return () => {
       sock.disconnect();
       setSocket(null);
       setSocketConnected(false);
     };
-  }, [roomId, userProfile, roomStatus, showToast]);
+  }, [roomId, userProfile, shouldConnectSocket, showToast]);
 
   const handleSaveJoinName = (e: React.FormEvent) => {
     e.preventDefault();
@@ -237,10 +395,14 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
     if (!trimmed) return;
     saveDisplayName(trimmed);
     setUserProfile((prev) => (prev ? { ...prev, name: trimmed } : prev));
-    setNeedsNamePrompt(false);
+    setRoomStatus(roomMeta?.requiresApproval ? 'waiting-approval' : 'ready');
   };
 
+  const isAdmin = Boolean(userProfile && adminUserId && userProfile.userId === adminUserId);
+  const editorReadOnly = !isAdmin && editorLocked;
+
   const handleLanguageChange = (nextLang: Language) => {
+    if (editorReadOnly) return;
     setLanguage(nextLang);
     socket?.emit('code:language-change', { roomId, language: nextLang });
   };
@@ -332,8 +494,16 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
   };
 
   const handleCreateNewRoom = async () => {
+    if (!userProfile) return;
     try {
-      const res = await fetch(`${API_URL}/api/rooms`, { method: 'POST' });
+      const res = await fetch(`${API_URL}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          adminUserId: userProfile.userId,
+          adminName: userProfile.name,
+        }),
+      });
       const data = await res.json();
       if (res.ok && data.roomId) {
         router.push(`/room/${encodeURIComponent(data.roomId)}`);
@@ -343,44 +513,162 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
     }
   };
 
+  // Loading state
   if (!userProfile || roomStatus === 'checking') {
     return (
-      <div className="h-screen bg-slate-50 dark:bg-[#0d1015] flex items-center justify-center text-xs text-slate-400 dark:text-zinc-400">
-        Verifying room...
+      <div className="h-screen bg-white dark:bg-[#0c1016] flex items-center justify-center text-xs text-slate-500 dark:text-zinc-400 font-mono">
+        VERIFYING ROOM #{roomId}...
       </div>
     );
   }
 
-  if (roomStatus === 'not-found') {
+  // Needs Display Name before entering / requesting entry
+  if (roomStatus === 'needs-name') {
     return (
-      <div className="h-screen bg-slate-50 dark:bg-[#0d1015] text-slate-900 dark:text-zinc-100 flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-white dark:bg-[#11141a] border border-slate-200 dark:border-zinc-800 rounded-2xl p-6 shadow-xl text-center space-y-4">
-          <div className="mx-auto h-11 w-11 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 flex items-center justify-center">
-            <AlertCircle className="h-5 w-5 text-rose-500" />
-          </div>
-          <div className="space-y-1.5">
-            <h2 className="text-base font-semibold">Room Not Found</h2>
-            <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
-              Room <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-900 font-mono text-rose-500">{roomId}</code>{' '}
-              does not exist or expired due to inactivity. Ask your teammate for a valid invite link or create a new room.
-            </p>
-          </div>
-          <div className="flex items-center justify-center gap-2.5 pt-1">
+      <div className="h-screen bg-white dark:bg-[#0c1016] text-slate-900 dark:text-zinc-100 flex flex-col">
+        <header className="h-16 px-6 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between">
+          <Link href="/">
+            <BrandMark />
+          </Link>
+        </header>
+        <div className="flex-1 flex items-center justify-center p-6">
+          <form
+            onSubmit={handleSaveJoinName}
+            className="w-full max-w-md bg-white dark:bg-[#10151d] border border-slate-300 dark:border-zinc-800 p-8 space-y-5"
+          >
+            <div>
+              <div className="text-[11px] font-mono uppercase tracking-[0.18em] text-[#4a7eb6]">
+                {visibility === 'private' ? 'Private Room · Approval Required' : 'Open Room'} · #{roomId}
+              </div>
+              <h2 className="font-serif text-2xl text-slate-950 dark:text-zinc-50 mt-1">
+                {roomName}
+              </h2>
+              {roomDescription && (
+                <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1">
+                  {roomDescription}
+                </p>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-zinc-400 mb-1.5">
+                Your Display Name
+              </label>
+              <input
+                type="text"
+                autoFocus
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                placeholder="Enter your name"
+                maxLength={24}
+                className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-[#0c1016] border border-slate-300 dark:border-zinc-700 text-sm focus:outline-none focus:border-[#4a7eb6]"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={!nameInput.trim()}
+              className="w-full py-2.5 bg-slate-900 hover:bg-[#2c5d94] dark:bg-zinc-100 dark:hover:bg-[#699cd3] disabled:opacity-50 text-white dark:text-slate-950 text-xs font-semibold uppercase tracking-wider"
+            >
+              {roomMeta?.requiresApproval ? 'Request Host Approval →' : 'Enter Workspace →'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  // Private Room Waiting Lobby
+  if (roomStatus === 'waiting-approval') {
+    return (
+      <div className="h-screen bg-white dark:bg-[#0c1016] text-slate-900 dark:text-zinc-100 flex flex-col">
+        <header className="h-16 px-6 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between">
+          <Link href="/">
+            <BrandMark />
+          </Link>
+        </header>
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-white dark:bg-[#10151d] border border-slate-300 dark:border-zinc-800 p-8 space-y-5 text-center">
+            <div className="mx-auto h-11 w-11 border border-[#699cd3]/50 bg-[#699cd3]/10 flex items-center justify-center">
+              <Lock className="h-5 w-5 text-[#4a7eb6]" />
+            </div>
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-mono uppercase tracking-[0.18em] text-[#4a7eb6]">
+                Private Room · #{roomId}
+              </div>
+              <h2 className="font-serif text-2xl text-slate-950 dark:text-zinc-50">
+                {roomName}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed pt-1">
+                Your request as <strong>{userProfile.name}</strong> has been sent to host{' '}
+                <strong>{adminName}</strong>. You will enter automatically once approved.
+              </p>
+            </div>
+            <div className="py-2.5 px-3 border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-[#0c1016] text-xs font-mono text-slate-600 dark:text-zinc-300 flex items-center justify-center gap-2">
+              <Clock className="h-3.5 w-3.5 text-[#4a7eb6] animate-spin" />
+              Waiting for host approval...
+            </div>
             <Link
               href="/"
-              className="px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 border border-slate-200 dark:border-zinc-700 text-xs font-medium flex items-center gap-1.5 transition-colors"
+              className="inline-flex items-center gap-1.5 text-xs text-slate-500 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
-              Back to Home
+              Cancel &amp; return home
             </Link>
-            <button
-              type="button"
-              onClick={handleCreateNewRoom}
-              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white dark:text-zinc-950 text-xs font-semibold flex items-center gap-1.5 transition-colors"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Create New Room
-            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Blocked / Not Found / Declined / Kicked / Full / Closed states
+  if (roomStatus !== 'ready') {
+    const titleMap: Record<string, string> = {
+      'not-found': 'Room Not Found',
+      declined: 'Request Declined',
+      kicked: 'Removed from Room',
+      full: 'Room at Capacity',
+      closed: 'Room Closed',
+    };
+    return (
+      <div className="h-screen bg-white dark:bg-[#0c1016] text-slate-900 dark:text-zinc-100 flex flex-col">
+        <header className="h-16 px-6 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between">
+          <Link href="/">
+            <BrandMark />
+          </Link>
+        </header>
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-white dark:bg-[#10151d] border border-slate-300 dark:border-zinc-800 p-8 text-center space-y-4">
+            <div className="mx-auto h-11 w-11 border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/20 flex items-center justify-center">
+              <AlertCircle className="h-5 w-5 text-rose-500" />
+            </div>
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-mono uppercase tracking-[0.18em] text-slate-400">
+                #{roomId}
+              </div>
+              <h2 className="font-serif text-2xl">{titleMap[roomStatus] || 'Unavailable'}</h2>
+              <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
+                {statusMessage ||
+                  'This room does not exist or may have expired due to inactivity.'}
+              </p>
+            </div>
+            <div className="flex items-center justify-center gap-2.5 pt-2">
+              <Link
+                href="/"
+                className="px-4 py-2 border border-slate-300 dark:border-zinc-700 hover:bg-slate-100 dark:hover:bg-zinc-800 text-xs font-medium flex items-center gap-1.5"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Back to Home
+              </Link>
+              <button
+                type="button"
+                onClick={handleCreateNewRoom}
+                className="px-4 py-2 bg-slate-900 hover:bg-[#2c5d94] dark:bg-zinc-100 dark:hover:bg-[#699cd3] text-white dark:text-slate-950 text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Create New Room
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -388,9 +676,13 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
   }
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-slate-50 dark:bg-[#0d1015] text-slate-900 dark:text-zinc-100 overflow-hidden transition-colors duration-200">
+    <div className="h-screen w-screen flex flex-col bg-white dark:bg-[#0c1016] text-slate-900 dark:text-zinc-100 overflow-hidden transition-colors duration-200">
       <TopNavbar
         roomId={roomId}
+        roomName={roomName}
+        visibility={visibility}
+        isAdmin={isAdmin}
+        pendingCount={pendingRequests.length}
         socket={socket}
         socketConnected={socketConnected}
         yjsStatus={yjsStatus}
@@ -399,6 +691,7 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
         isFetchingProblem={isFetchingProblem}
         theme={theme}
         onToggleTheme={toggleTheme}
+        onOpenAdminDrawer={() => setAdminDrawerOpen(true)}
         onFetchProblem={handleFetchProblem}
         onToast={showToast}
       />
@@ -409,40 +702,57 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
           <Panel
             defaultSize={40}
             minSize={24}
-            className="flex flex-col min-w-0 bg-white dark:bg-[#0d1015] transition-colors duration-200"
+            className="flex flex-col min-w-0 bg-white dark:bg-[#0c1016] transition-colors duration-200"
           >
-            <div className="h-11 px-3 border-b border-slate-200 dark:border-zinc-800/80 bg-slate-50/80 dark:bg-[#11141a] flex items-center justify-between shrink-0">
+            <div className="h-11 px-3 border-b border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-[#10151d] flex items-center justify-between shrink-0">
               <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={() => setLeftTab('problem')}
-                  className={`h-7 px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                  className={`h-7 px-3 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
                     leftTab === 'problem'
-                      ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 border border-slate-200 dark:border-zinc-700 shadow-sm'
-                      : 'text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-zinc-200 hover:bg-slate-200/50 dark:hover:bg-zinc-800/50'
+                      ? 'bg-white dark:bg-zinc-800 text-slate-950 dark:text-zinc-100 border border-slate-300 dark:border-zinc-700'
+                      : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
                   }`}
                 >
-                  <BookOpen className="h-3.5 w-3.5 text-emerald-500" />
+                  <BookOpen className="h-3.5 w-3.5 text-[#4a7eb6]" />
                   Problem
                 </button>
                 <button
                   type="button"
                   onClick={() => setLeftTab('whiteboard')}
-                  className={`h-7 px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                  className={`h-7 px-3 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors ${
                     leftTab === 'whiteboard'
-                      ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 border border-slate-200 dark:border-zinc-700 shadow-sm'
-                      : 'text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-zinc-200 hover:bg-slate-200/50 dark:hover:bg-zinc-800/50'
+                      ? 'bg-white dark:bg-zinc-800 text-slate-950 dark:text-zinc-100 border border-slate-300 dark:border-zinc-700'
+                      : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
                   }`}
                 >
-                  <PenTool className="h-3.5 w-3.5 text-sky-500" />
+                  <PenTool className="h-3.5 w-3.5 text-[#4a7eb6]" />
                   Whiteboard
                 </button>
               </div>
 
-              {problem && leftTab === 'problem' && (
-                <span className="text-[11px] font-mono text-slate-400 dark:text-zinc-500 truncate max-w-[140px]">
-                  {problem.problemId}
-                </span>
+              {leftTab === 'problem' && (
+                <div className="flex items-center gap-2">
+                  {problem && (
+                    <span className="text-[11px] font-mono text-slate-400 dark:text-zinc-500 truncate max-w-[100px]">
+                      {problem.problemId}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCloudflareWarning(null);
+                      setManualTarget(null);
+                      setManualModalOpen(true);
+                    }}
+                    className="h-7 px-2.5 bg-white dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-[11px] font-medium text-slate-700 dark:text-zinc-200 flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    title={problem ? 'Edit or replace loaded problem' : 'Load or enter a problem manually'}
+                  >
+                    <FileEdit className="h-3 w-3 text-[#4a7eb6]" />
+                    <span>{problem ? 'Edit / Replace' : 'Manual Load'}</span>
+                  </button>
+                </div>
               )}
             </div>
 
@@ -470,7 +780,7 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
             </div>
           </Panel>
 
-          <PanelResizeHandle className="w-1 bg-slate-200/80 dark:bg-zinc-800/70 hover:bg-emerald-500/70 active:bg-emerald-500 transition-colors cursor-col-resize" />
+          <PanelResizeHandle className="w-1 bg-slate-200 dark:bg-zinc-800 hover:bg-[#4a7eb6] active:bg-[#4a7eb6] transition-colors cursor-col-resize" />
 
           {/* Right Pane (60% default): Editor (65%) + Test Cases (35%) */}
           <Panel defaultSize={60} minSize={34} className="min-w-0">
@@ -478,7 +788,9 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
               <Panel defaultSize={65} minSize={28} className="min-h-0">
                 <CollaborativeEditor
                   roomId={roomId}
+                  userId={userProfile.userId}
                   language={language}
+                  readOnly={editorReadOnly}
                   theme={theme}
                   onLanguageChange={handleLanguageChange}
                   userName={userProfile.name}
@@ -495,7 +807,7 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
                 />
               </Panel>
 
-              <PanelResizeHandle className="h-1 bg-slate-200/80 dark:bg-zinc-800/70 hover:bg-emerald-500/70 active:bg-emerald-500 transition-colors cursor-row-resize" />
+              <PanelResizeHandle className="h-1 bg-slate-200 dark:bg-zinc-800 hover:bg-[#4a7eb6] active:bg-[#4a7eb6] transition-colors cursor-row-resize" />
 
               <Panel defaultSize={35} minSize={20} className="min-h-0">
                 <TestCasesPanel
@@ -514,39 +826,76 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
         </PanelGroup>
       </div>
 
-      {/* Display Name Prompt for Direct Invite Links */}
-      {needsNamePrompt && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-          <form
-            onSubmit={handleSaveJoinName}
-            className="w-full max-w-sm bg-white dark:bg-[#141820] border border-slate-200 dark:border-zinc-800 rounded-2xl p-6 shadow-2xl space-y-4"
-          >
-            <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-emerald-500" />
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                Join Room <span className="font-mono text-emerald-600 dark:text-emerald-400">{roomId}</span>
-              </h3>
+      {/* Host Controls & Members Drawer */}
+      <AdminDrawer
+        isOpen={adminDrawerOpen}
+        onClose={() => setAdminDrawerOpen(false)}
+        roomId={roomId}
+        roomName={roomName}
+        roomDescription={roomDescription}
+        visibility={visibility}
+        adminUserId={adminUserId}
+        adminName={adminName}
+        selfUserId={userProfile.userId}
+        editorLocked={editorLocked}
+        maxParticipants={maxParticipants}
+        participants={participants}
+        pendingRequests={pendingRequests}
+        onApproveJoin={(targetUserId) =>
+          socket?.emit('admin:approve-join', { roomId, targetUserId })
+        }
+        onDeclineJoin={(targetUserId) =>
+          socket?.emit('admin:decline-join', { roomId, targetUserId })
+        }
+        onKickParticipant={(targetUserId) =>
+          socket?.emit('admin:kick', { roomId, targetUserId })
+        }
+        onTransferAdmin={(targetUserId) =>
+          socket?.emit('admin:transfer', { roomId, targetUserId })
+        }
+        onUpdateSettings={(patch) =>
+          socket?.emit('admin:update-settings', { roomId, ...patch })
+        }
+        onClearWhiteboard={() =>
+          socket?.emit('admin:clear-whiteboard', { roomId })
+        }
+        onCloseRoom={() => socket?.emit('admin:close-room', { roomId })}
+      />
+
+      {/* Non-blocking Join Request Banner for Host */}
+      {isAdmin && pendingRequests.length > 0 && !adminDrawerOpen && (
+        <div className="fixed bottom-4 left-4 z-40 max-w-sm bg-white dark:bg-[#10151d] border border-[#4a7eb6] shadow-xl p-3.5 space-y-2.5">
+          <div className="text-[11px] font-mono uppercase tracking-wider text-[#4a7eb6]">
+            Private Room Request ({pendingRequests.length})
+          </div>
+          {pendingRequests.slice(0, 2).map((req) => (
+            <div key={req.userId} className="flex items-center justify-between gap-3 text-xs">
+              <span className="font-medium truncate">
+                <strong>{req.name}</strong> wants to join
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    socket?.emit('admin:approve-join', { roomId, targetUserId: req.userId })
+                  }
+                  className="px-2.5 py-1 bg-slate-900 hover:bg-[#2c5d94] dark:bg-zinc-100 dark:hover:bg-[#699cd3] text-white dark:text-slate-950 text-[11px] font-medium flex items-center gap-1"
+                >
+                  <Check className="h-3 w-3" />
+                  Approve
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    socket?.emit('admin:decline-join', { roomId, targetUserId: req.userId })
+                  }
+                  className="px-2 py-1 border border-slate-300 dark:border-zinc-700 text-[11px] text-rose-600 dark:text-rose-400"
+                >
+                  Decline
+                </button>
+              </div>
             </div>
-            <p className="text-xs text-slate-500 dark:text-zinc-400">
-              Enter your display name so teammates see your cursor and voice badge.
-            </p>
-            <input
-              type="text"
-              autoFocus
-              value={nameInput}
-              onChange={(e) => setNameInput(e.target.value)}
-              placeholder="Your display name"
-              maxLength={24}
-              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-sm text-slate-900 dark:text-zinc-100 focus:outline-none focus:border-emerald-500"
-            />
-            <button
-              type="submit"
-              disabled={!nameInput.trim()}
-              className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 disabled:opacity-50 text-white dark:text-zinc-950 font-semibold text-xs transition-colors"
-            >
-              Enter Workspace
-            </button>
-          </form>
+          ))}
         </div>
       )}
 
@@ -555,15 +904,16 @@ export default function RoomWorkspace({ roomId }: RoomWorkspaceProps) {
         isOpen={manualModalOpen}
         roomId={roomId}
         cloudflareWarning={cloudflareWarning}
+        currentProblem={problem}
         initialTarget={manualTarget}
         onClose={() => setManualModalOpen(false)}
-        onSaved={() => showToast('Problem synced to room!')}
+        onSaved={() => showToast('Problem synced to room.')}
       />
 
-      {/* Calm Toast Notification */}
+      {/* Toast Notification */}
       {toast && (
-        <div className="fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-xl bg-white dark:bg-[#141820] border border-emerald-200 dark:border-emerald-500/40 shadow-lg text-xs font-medium text-slate-800 dark:text-zinc-100 flex items-center gap-2">
-          <span className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" />
+        <div className="fixed bottom-4 right-4 z-50 px-4 py-2.5 bg-white dark:bg-[#10151d] border border-slate-300 dark:border-zinc-700 shadow-lg text-xs font-medium text-slate-900 dark:text-zinc-100 flex items-center gap-2">
+          <span className="h-2 w-2 bg-[#4a7eb6] shrink-0" />
           <span>{toast}</span>
         </div>
       )}

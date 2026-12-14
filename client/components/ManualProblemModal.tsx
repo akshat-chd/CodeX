@@ -14,20 +14,37 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { API_URL, getPublicApiOrigin } from '@/lib/constants';
+import { API_URL, copyToClipboard, getPublicApiOrigin } from '@/lib/constants';
 import { buildImportBookmarklet } from './ProblemViewer';
-import { TestCase } from '@/types/room';
+import { ProblemData, TestCase } from '@/types/room';
+
+function statementHtmlToPlainText(html: string): string {
+  return html
+    .replace(/<\/(p|div|li|h\d)>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 interface ManualProblemModalProps {
   isOpen: boolean;
   roomId: string;
   cloudflareWarning?: string | null;
+  currentProblem?: ProblemData | null;
   initialTarget?: {
     contestId?: string;
     index?: string;
     problemId?: string;
     url?: string;
     title?: string;
+    rating?: number;
+    tags?: string[];
   } | null;
   onClose: () => void;
   onSaved: () => void;
@@ -39,6 +56,7 @@ export default function ManualProblemModal({
   isOpen,
   roomId,
   cloudflareWarning,
+  currentProblem,
   initialTarget,
   onClose,
   onSaved,
@@ -57,34 +75,58 @@ export default function ManualProblemModal({
   const [error, setError] = useState<string | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
 
+  const bookmarkletHref = useMemo(() => buildImportBookmarklet(roomId), [roomId]);
+
   useEffect(() => {
     if (!isOpen) return;
     setError(null);
     setRawHtml('');
     if (initialTarget) {
+      setActiveTab('html');
       setProblemUrlOrId(initialTarget.url || initialTarget.problemId || '');
       setTitle(
         initialTarget.title ||
           (initialTarget.problemId ? `Problem ${initialTarget.problemId}` : '')
       );
+      setTimeLimit('1 second');
+      setMemoryLimit('256 megabytes');
+      setStatementText('');
+      setSamples([{ input: '', expectedOutput: '' }]);
+    } else if (currentProblem) {
+      setActiveTab('manual');
+      setProblemUrlOrId(currentProblem.url || currentProblem.problemId || '');
+      setTitle(currentProblem.title || '');
+      setTimeLimit(currentProblem.timeLimit || '1 second');
+      setMemoryLimit(currentProblem.memoryLimit || '256 megabytes');
+      setStatementText(statementHtmlToPlainText(currentProblem.statementHtml || ''));
+      setSamples(
+        currentProblem.sampleTests && currentProblem.sampleTests.length > 0
+          ? currentProblem.sampleTests.map((t) => ({
+              input: t.input,
+              expectedOutput: t.expectedOutput,
+            }))
+          : [{ input: '', expectedOutput: '' }]
+      );
     } else {
+      setActiveTab('html');
       setProblemUrlOrId('');
       setTitle('');
+      setTimeLimit('1 second');
+      setMemoryLimit('256 megabytes');
+      setStatementText('');
+      setSamples([{ input: '', expectedOutput: '' }]);
     }
-  }, [isOpen, initialTarget]);
+  }, [isOpen, initialTarget, currentProblem]);
 
   if (!isOpen) return null;
 
   const companionWebhookUrl = `${getPublicApiOrigin()}/api/rooms/${encodeURIComponent(roomId)}/companion`;
-  const bookmarkletHref = useMemo(() => buildImportBookmarklet(roomId), [roomId]);
 
   const handleCopyWebhook = async () => {
-    try {
-      await navigator.clipboard.writeText(companionWebhookUrl);
+    const ok = await copyToClipboard(companionWebhookUrl);
+    if (ok) {
       setCopiedWebhook(true);
       setTimeout(() => setCopiedWebhook(false), 2000);
-    } catch {
-      // ignore
     }
   };
 
@@ -213,7 +255,7 @@ export default function ManualProblemModal({
             }`}
           >
             <Code2 className="h-3.5 w-3.5" />
-            Paste CF Page HTML
+            Smart Paste (Text / HTML)
           </button>
           <button
             type="button"
@@ -243,18 +285,30 @@ export default function ManualProblemModal({
 
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-5 space-y-4">
           {cloudflareWarning && (
-            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-200">
-              <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
-              <div>
-                <div className="font-semibold">
-                  Codeforces blocked direct server fetch (HTTP 403)
-                  {initialTarget?.title ? ` — Found "${initialTarget.title}" via CF API` : ''}
-                </div>
-                <div className="opacity-85 mt-0.5">
-                  Use the <strong>CFCollab Chrome Extension</strong> for 1-click import from your
-                  open browser tab, paste the page HTML below, or enter fields manually.
+            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 flex items-start justify-between gap-3 text-xs text-amber-800 dark:text-amber-200">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold">
+                    Cloudflare blocked direct server fetch (403)
+                    {initialTarget?.title ? ` — "${initialTarget.title}"` : ''}
+                    {typeof initialTarget?.rating === 'number' ? ` (*${initialTarget.rating})` : ''}
+                  </div>
+                  <div className="opacity-85 mt-0.5">
+                    Open the problem on Codeforces, press <strong>Cmd+A → Cmd+C</strong> (no View Source needed!), and paste below—or click <strong>Send to CFCollab</strong> with the Chrome extension.
+                  </div>
                 </div>
               </div>
+              {initialTarget?.url && (
+                <a
+                  href={initialTarget.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors"
+                >
+                  Open on CF ↗
+                </a>
+              )}
             </div>
           )}
 
@@ -284,15 +338,19 @@ export default function ManualProblemModal({
                 ) : null}
                 , press{' '}
                 <kbd className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-200">
-                  Cmd/Ctrl+U
+                  Cmd/Ctrl+A
                 </kbd>{' '}
-                (View Page Source), copy all, and paste below.
+                then{' '}
+                <kbd className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-200">
+                  Cmd/Ctrl+C
+                </kbd>{' '}
+                (or View Source HTML), and paste below—we auto-extract statement &amp; sample tests.
               </div>
               <textarea
                 rows={10}
                 value={rawHtml}
                 onChange={(e) => setRawHtml(e.target.value)}
-                placeholder="Paste full Codeforces page HTML or <div class='problem-statement'>...</div> here..."
+                placeholder="Paste visible Codeforces page text (Cmd+A, Cmd+C) or HTML source here..."
                 className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-xs font-mono text-slate-800 dark:text-zinc-100 focus:outline-none focus:border-emerald-500"
               />
             </div>
@@ -457,7 +515,7 @@ export default function ManualProblemModal({
               <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-zinc-900/70 border border-slate-200 dark:border-zinc-800 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                    Option 2: CFCollab Companion Extension (Auto-detects open room)
+                    Option 2: CFCollab Extension v2 (1-Click Button Inside Codeforces)
                   </span>
                   <a
                     href={`${API_URL}/api/extension/download`}
@@ -469,16 +527,12 @@ export default function ManualProblemModal({
                 </div>
                 <ol className="list-decimal pl-4 space-y-1 text-slate-500 dark:text-zinc-400">
                   <li>
-                    Download &amp; unzip the extension above, open{' '}
+                    Download &amp; unzip once, open{' '}
                     <code className="text-slate-700 dark:text-zinc-200">chrome://extensions</code>,
-                    and enable <strong>Developer mode</strong>.
+                    enable <strong>Developer mode</strong>, and <strong>Load unpacked</strong>.
                   </li>
                   <li>
-                    Click <strong>Load unpacked</strong> and select the unzipped folder.
-                  </li>
-                  <li>
-                    Open any Codeforces problem while this room tab is open and click{' '}
-                    <strong>Send Problem to Room</strong>.
+                    Every Codeforces problem will now show a <strong>Send to CFCollab</strong> button right next to the title—1 click syncs to your open room (or creates a new room automatically!).
                   </li>
                 </ol>
               </div>
@@ -529,7 +583,7 @@ export default function ManualProblemModal({
                 {submitting
                   ? 'Importing...'
                   : activeTab === 'html'
-                    ? 'Parse HTML & Sync to Room'
+                    ? 'Parse & Sync to Room'
                     : 'Save & Sync to Room'}
               </button>
             )}

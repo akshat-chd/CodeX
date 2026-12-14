@@ -1,12 +1,22 @@
-import { RoomState, TestCase } from '../types';
+import { RoomPublicSummary, RoomState, RoomVisibility, TestCase } from '../types';
+
+export interface CreateRoomOptions {
+  roomId: string;
+  name?: string;
+  description?: string;
+  visibility?: RoomVisibility;
+  adminUserId?: string;
+  adminName?: string;
+  maxParticipants?: number;
+}
 
 export interface RoomStore {
   getRoom(roomId: string): Promise<RoomState | undefined>;
-  createRoom(roomId: string): Promise<RoomState>;
-  getOrCreateRoom(roomId: string): Promise<RoomState>;
+  createRoom(options: CreateRoomOptions): Promise<RoomState>;
   saveRoom(room: RoomState): Promise<void>;
   deleteRoom(roomId: string): Promise<void>;
   listRoomIds(): Promise<string[]>;
+  listPublicRooms(): Promise<RoomPublicSummary[]>;
   cleanupIdleRooms(idleTtlMs: number): Promise<string[]>;
 }
 
@@ -25,15 +35,28 @@ export class InMemoryRoomStore implements RoomStore {
     return this.rooms.get(roomId);
   }
 
-  async createRoom(roomId: string): Promise<RoomState> {
-    const existing = this.rooms.get(roomId);
+  async createRoom(options: CreateRoomOptions): Promise<RoomState> {
+    const existing = this.rooms.get(options.roomId);
     if (existing) {
       return existing;
     }
 
     const now = Date.now();
+    const adminUserId = options.adminUserId?.trim() || 'host';
+    const maxParticipants = Math.min(Math.max(Number(options.maxParticipants || 8), 2), 20);
+
     const room: RoomState = {
-      roomId,
+      roomId: options.roomId,
+      name: options.name?.trim() || `Room ${options.roomId}`,
+      description: options.description?.trim() || '',
+      visibility: options.visibility === 'private' ? 'private' : 'public',
+      adminUserId,
+      adminName: options.adminName?.trim() || 'Host',
+      approvedUserIds: [adminUserId],
+      pendingRequests: [],
+      kickedUserIds: [],
+      editorLocked: false,
+      maxParticipants,
       problem: null,
       language: 'cpp',
       testCases: [{ ...DEFAULT_SAMPLE_TEST }],
@@ -46,12 +69,8 @@ export class InMemoryRoomStore implements RoomStore {
       updatedAt: now,
     };
 
-    this.rooms.set(roomId, room);
+    this.rooms.set(options.roomId, room);
     return room;
-  }
-
-  async getOrCreateRoom(roomId: string): Promise<RoomState> {
-    return this.createRoom(roomId);
   }
 
   async saveRoom(room: RoomState): Promise<void> {
@@ -65,6 +84,25 @@ export class InMemoryRoomStore implements RoomStore {
 
   async listRoomIds(): Promise<string[]> {
     return Array.from(this.rooms.keys());
+  }
+
+  async listPublicRooms(): Promise<RoomPublicSummary[]> {
+    const result: RoomPublicSummary[] = [];
+    for (const room of this.rooms.values()) {
+      if (room.visibility !== 'public') continue;
+      result.push({
+        roomId: room.roomId,
+        name: room.name,
+        description: room.description,
+        adminName: room.adminName,
+        participantCount: room.participants.length,
+        maxParticipants: room.maxParticipants,
+        problemId: room.problem?.problemId,
+        problemTitle: room.problem?.title,
+        createdAt: room.createdAt,
+      });
+    }
+    return result.sort((a, b) => b.createdAt - a.createdAt);
   }
 
   async cleanupIdleRooms(idleTtlMs: number): Promise<string[]> {

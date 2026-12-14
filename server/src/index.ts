@@ -15,13 +15,19 @@ import {
   fetchCodeforcesProblem,
   fetchProblemMetadataFromApi,
   parseCodeforcesHtml,
+  parseCodeforcesPlainText,
   parseCodeforcesTarget,
   sanitizeProblemHtml,
+  searchCodeforcesProblems,
 } from './services/cfParser';
+import { problemCache } from './services/problemCache';
 import { createCodeRunner } from './services/codeRunner';
-import { registerSocketHandlers } from './socket/registerSocketHandlers';
+import {
+  isUserAuthorizedInRoom,
+  registerSocketHandlers,
+} from './socket/registerSocketHandlers';
 import { createZipFromDirectory } from './utils/zipBuilder';
-import { Language, ProblemData, RoomState, TestCase } from './types';
+import { Language, ProblemData, RoomState, RoomVisibility, TestCase } from './types';
 
 const PORT = Number(process.env.PORT || 4000);
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || 'http://localhost:3000';
@@ -123,6 +129,12 @@ httpServer.on('upgrade', async (req, socket, head) => {
       socket.destroy();
       return;
     }
+    const userId = url.searchParams.get('userId') || '';
+    if (room.visibility === 'private' && !isUserAuthorizedInRoom(room, userId)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     yjsWss.handleUpgrade(req, socket, head, (ws) => {
       setupWSConnection(ws, req, { docName });
     });
@@ -157,6 +169,7 @@ function generateUniqueRoomId(): string {
 
 async function applyProblemToRoom(room: RoomState, problem: ProblemData) {
   room.problem = problem;
+  problemCache.set(problem);
   const existingCustomTests = room.testCases.filter((tc) => !tc.isSample);
   const sampleTests: TestCase[] = (problem.sampleTests || []).map((tc, i) => ({
     id: tc.id || `sample-${i + 1}`,
@@ -192,7 +205,18 @@ app.get('/api/health', async (_req: Request, res: Response) => {
 });
 
 app.post('/api/rooms', async (req: Request, res: Response) => {
-  const requested = typeof req.body?.roomId === 'string' ? req.body.roomId.trim() : '';
+  const body = (req.body || {}) as {
+    roomId?: string;
+    name?: string;
+    description?: string;
+    visibility?: RoomVisibility;
+    maxParticipants?: number;
+    adminUserId?: string;
+    adminName?: string;
+    problemInput?: string;
+  };
+
+  const requested = typeof body.roomId === 'string' ? body.roomId.trim() : '';
   if (requested && !/^[A-Za-z0-9_-]{4,32}$/.test(requested)) {
     res.status(400).json({ error: 'Invalid Room ID format.' });
     return;
@@ -203,15 +227,41 @@ app.post('/api/rooms', async (req: Request, res: Response) => {
     roomId = generateUniqueRoomId();
   }
 
-  const room = await roomStore.createRoom(roomId);
+  const room = await roomStore.createRoom({
+    roomId,
+    name: body.name,
+    description: body.description,
+    visibility: body.visibility,
+    maxParticipants: body.maxParticipants,
+    adminUserId: body.adminUserId,
+    adminName: body.adminName,
+  });
+
+  if (body.problemInput && body.problemInput.trim()) {
+    try {
+      const problem = await fetchCodeforcesProblem(body.problemInput.trim());
+      await applyProblemToRoom(room, problem);
+    } catch {
+      // Optional initial problem may hit Cloudflare 403; room creation still succeeds
+    }
+  }
+
   res.status(201).json({
     roomId: room.roomId,
+    name: room.name,
+    visibility: room.visibility,
     createdAt: room.createdAt,
   });
 });
 
+app.get('/api/rooms/public', async (_req: Request, res: Response) => {
+  const rooms = await roomStore.listPublicRooms();
+  res.json({ rooms });
+});
+
 app.get('/api/rooms/:roomId', async (req: Request, res: Response) => {
   const roomId = String(req.params.roomId || '').trim();
+  const userId = String(req.query.userId || '').trim();
   if (!roomId) {
     res.status(400).json({ exists: false, error: 'Invalid roomId.' });
     return;
@@ -223,10 +273,27 @@ app.get('/api/rooms/:roomId', async (req: Request, res: Response) => {
     return;
   }
 
+  const isAdmin = Boolean(userId && room.adminUserId === userId);
+  const isKicked = Boolean(userId && room.kickedUserIds.includes(userId));
+  const isApproved = Boolean(userId && isUserAuthorizedInRoom(room, userId));
+  const isFull =
+    room.participants.length >= room.maxParticipants &&
+    !room.participants.some((p) => p.userId === userId);
+
   res.json({
     exists: true,
     roomId: room.roomId,
+    name: room.name,
+    description: room.description,
+    visibility: room.visibility,
+    adminName: room.adminName,
     participantCount: room.participants.length,
+    maxParticipants: room.maxParticipants,
+    isAdmin,
+    isApproved,
+    isKicked,
+    isFull,
+    requiresApproval: room.visibility === 'private' && !isApproved && !isAdmin,
   });
 });
 
@@ -262,6 +329,20 @@ app.get('/api/extension/download', (_req: Request, res: Response) => {
   res.setHeader('Content-Type', 'application/zip');
   res.setHeader('Content-Disposition', 'attachment; filename="cfcollab-extension.zip"');
   res.send(cachedExtensionZip);
+});
+
+app.get('/api/problem/cached', (_req: Request, res: Response) => {
+  res.json({ problems: problemCache.listSummaries(24) });
+});
+
+app.get('/api/problem/search', async (req: Request, res: Response) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) {
+    res.json({ results: [] });
+    return;
+  }
+  const results = await searchCodeforcesProblems(q, problemCache.getCachedIdSet(), 8);
+  res.json({ results });
 });
 
 app.post('/api/problem/fetch', fetchLimiter, async (req: Request, res: Response) => {
@@ -333,19 +414,21 @@ app.post('/api/rooms/:roomId/problem', async (req: Request, res: Response) => {
     problemUrlOrId?: string;
     statementText?: string;
     rawHtml?: string;
+    smartInput?: string;
     closePopup?: string;
   };
 
   if (
     !body ||
     (!body.rawHtml &&
+      !body.smartInput &&
       !body.title &&
       !body.statementHtml &&
       !body.statementText &&
       !body.sampleTests)
   ) {
     res.status(400).json({
-      error: 'Problem payload must include rawHtml, title, statement, or sample tests.',
+      error: 'Problem payload must include pasted content, title, statement, or sample tests.',
     });
     return;
   }
@@ -358,35 +441,52 @@ app.post('/api/rooms/:roomId/problem', async (req: Request, res: Response) => {
         ? parseCodeforcesTarget(`${body.contestId}${body.index}`)
         : null;
 
-  if (body.rawHtml) {
-    const parsedFromHtml = parseCodeforcesHtml(
-      body.rawHtml,
-      parsedTarget || {
-        contestId: body.contestId,
-        index: body.index?.toUpperCase(),
-        problemId: body.problemId,
-        url: body.url,
-      },
-      body.source || 'manual'
-    );
-    if (!parsedFromHtml) {
+  const rawBlob = body.rawHtml || body.smartInput;
+  if (rawBlob) {
+    const looksLikeHtml = /<div[^>]*problem-statement/i.test(rawBlob) || /<\s*(p|div|span|html|body)\b/i.test(rawBlob);
+    const targetMeta = parsedTarget || {
+      contestId: body.contestId,
+      index: body.index?.toUpperCase(),
+      problemId: body.problemId,
+      url: body.url,
+    };
+
+    let parsed = looksLikeHtml
+      ? parseCodeforcesHtml(rawBlob, targetMeta, body.source || 'manual')
+      : null;
+
+    if (!parsed && !looksLikeHtml) {
+      parsed = parseCodeforcesPlainText(rawBlob, targetMeta, body.title);
+    }
+
+    if (!parsed) {
       res.status(400).json({
-        error:
-          'Could not find a Codeforces .problem-statement element inside the pasted HTML.',
+        error: looksLikeHtml
+          ? 'Could not find a Codeforces .problem-statement element inside the pasted HTML.'
+          : 'Could not extract a Codeforces problem from the pasted text. Try copying from the problem title down through the Examples.',
       });
       return;
     }
-    await applyProblemToRoom(room, parsedFromHtml);
+
+    if (parsed.contestId && parsed.index && !parsed.rating) {
+      const apiMeta = await fetchProblemMetadataFromApi(parsed.contestId, parsed.index);
+      if (apiMeta) {
+        parsed.rating = apiMeta.rating;
+        parsed.tags = apiMeta.tags;
+      }
+    }
+
+    await applyProblemToRoom(room, parsed);
 
     if (isFormPost || body.closePopup === '1') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.send(
-        `<!doctype html><html><body style="margin:0;background:#0d1015;color:#34d399;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;text-align:center"><div><h2 style="margin:0 0 8px">Synced to Room ${roomId}</h2><p style="color:#a1a1aa;font-size:13px;margin:0">You can close this tab now.</p></div><script>setTimeout(()=>window.close(),700)</script></body></html>`
+        `<!doctype html><html><body style="margin:0;background:#0d1015;color:#78ace3;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;text-align:center"><div><h2 style="margin:0 0 8px">Synced to Room ${roomId}</h2><p style="color:#a1a1aa;font-size:13px;margin:0">You can close this tab now.</p></div><script>setTimeout(()=>window.close(),700)</script></body></html>`
       );
       return;
     }
 
-    res.json({ problem: parsedFromHtml, testCases: room.testCases });
+    res.json({ problem: parsed, testCases: room.testCases });
     return;
   }
 
@@ -441,6 +541,62 @@ app.post('/api/rooms/:roomId/problem', async (req: Request, res: Response) => {
 
   await applyProblemToRoom(room, problem);
   res.json({ problem, testCases: room.testCases });
+});
+
+/**
+ * 1-Click room creation + problem import for the extension when no room tab is open yet.
+ */
+app.post('/api/rooms/quick-import', async (req: Request, res: Response) => {
+  const body = (req.body || {}) as {
+    rawHtml?: string;
+    url?: string;
+    adminUserId?: string;
+    adminName?: string;
+  };
+
+  if (!body.rawHtml) {
+    res.status(400).json({ error: 'Missing rawHtml in quick-import payload.' });
+    return;
+  }
+
+  const parsedTarget = body.url ? parseCodeforcesTarget(body.url) : null;
+  const parsed = parseCodeforcesHtml(
+    body.rawHtml,
+    parsedTarget || { url: body.url },
+    'extension'
+  );
+  if (!parsed) {
+    res.status(400).json({ error: 'Could not parse Codeforces problem HTML.' });
+    return;
+  }
+
+  if (parsed.contestId && parsed.index && !parsed.rating) {
+    const apiMeta = await fetchProblemMetadataFromApi(parsed.contestId, parsed.index);
+    if (apiMeta) {
+      parsed.rating = apiMeta.rating;
+      parsed.tags = apiMeta.tags;
+    }
+  }
+
+  let roomId = generateUniqueRoomId();
+  while (await roomStore.getRoom(roomId)) {
+    roomId = generateUniqueRoomId();
+  }
+
+  const room = await roomStore.createRoom({
+    roomId,
+    name: parsed.problemId && parsed.problemId !== 'MANUAL' ? `CF ${parsed.problemId}` : parsed.title,
+    visibility: 'public',
+    adminUserId: body.adminUserId,
+    adminName: body.adminName || 'CF Importer',
+  });
+
+  await applyProblemToRoom(room, parsed);
+
+  res.status(201).json({
+    roomId: room.roomId,
+    problem: parsed,
+  });
 });
 
 /**
